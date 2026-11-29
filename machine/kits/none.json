@@ -1,0 +1,11 @@
+{
+  "name": "none",
+  "version": 1,
+  "title": "Empty machine",
+  "description": "IRIS and nothing else: the welcome folder, no playbooks.",
+  "files": [
+    "base"
+  ],
+  "playbooks": [],
+  "agents": []
+}

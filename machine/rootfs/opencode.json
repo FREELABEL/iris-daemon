@@ -1,0 +1,83 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "iris/iris-ai",
+  "enabled_providers": [
+    "iris"
+  ],
+  "disabled_providers": [
+    "opencode"
+  ],
+  "provider": {
+    "iris": {
+      "name": "IRIS",
+      "npm": "@ai-sdk/openai-compatible",
+      "options": {
+        "apiKey": "{env:IRIS_API_KEY}",
+        "baseURL": "https://heyiris.io/api/v6/openai",
+        "includeUsage": true
+      },
+      "models": {
+        "iris-ai": {
+          "name": "IRIS AI",
+          "tools": true,
+          "modalities": {
+            "input": [
+              "text"
+            ],
+            "output": [
+              "text"
+            ]
+          }
+        },
+        "iris-ai-reasoning": {
+          "name": "IRIS AI Reasoning",
+          "tools": true,
+          "modalities": {
+            "input": [
+              "text"
+            ],
+            "output": [
+              "text"
+            ]
+          }
+        },
+        "gpt-5.6-luna": {
+          "name": "GPT-5.6 Luna",
+          "tools": true,
+          "modalities": {
+            "input": [
+              "text"
+            ],
+            "output": [
+              "text"
+            ]
+          }
+        },
+        "glm-5.3-flash": {
+          "name": "GLM 5.3 Flash",
+          "tools": true,
+          "modalities": {
+            "input": [
+              "text"
+            ],
+            "output": [
+              "text"
+            ]
+          }
+        },
+        "deepseek-v4.1-flash": {
+          "name": "DeepSeek V4.1 Flash",
+          "tools": true,
+          "modalities": {
+            "input": [
+              "text"
+            ],
+            "output": [
+              "text"
+            ]
+          }
+        }
+      }
+    }
+  }
+}

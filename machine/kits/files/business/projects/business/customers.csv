@@ -1,0 +1,4 @@
+name,email,last_order,total_spent
+Sample Customer One,one@example.com,2026-10-02,240.00
+Sample Customer Two,two@example.com,2026-11-14,85.50
+Sample Customer Three,three@example.com,2026-09-21,1310.00

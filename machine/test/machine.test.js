@@ -1,0 +1,132 @@
+// IRIS machine image: the boot contract and the starter kits (#194772).
+// node --test machine/test/
+
+const test = require('node:test')
+const assert = require('node:assert')
+const fs = require('fs')
+const os = require('os')
+const path = require('path')
+const { execFileSync, spawnSync } = require('child_process')
+const { plan, main } = require('../rootfs/configure')
+const { applyKit, loadKit } = require('../rootfs/kit-apply')
+
+const KITS = path.join(__dirname, '..', 'kits')
+const NODE_KEY = 'node_live_' + 'n'.repeat(40)
+const SDK_KEY = 'sdk_' + 's'.repeat(40)
+const ENV = {
+  IRIS_API_URL: 'https://freelabel.net',
+  NODE_API_KEY: NODE_KEY,
+  PUSHER_KEY: 'pk',
+  PUSHER_CLUSTER: 'us2',
+  IRIS_API_KEY: SDK_KEY,
+  IRIS_USER_ID: '5624',
+  IRIS_MACHINE_NAME: 'Iris Machine Test',
+  IRIS_STARTER_KIT: 'builder',
+  IRIS_MACHINE_SIZE: 'small'
+}
+
+const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'iris-machine-'))
+const mode = f => fs.statSync(f).mode & 0o777
+
+test('configure: boot env becomes sdk env, node config and machine.json, all 0600', () => {
+  const home = tmp()
+  const p = main({ ...ENV, HOME: home }, home)
+  const sdk = fs.readFileSync(path.join(home, '.iris/sdk/.env'), 'utf-8')
+  assert.match(sdk, new RegExp(`^IRIS_API_KEY=${SDK_KEY}$`, 'm'))
+  assert.match(sdk, /^IRIS_USER_ID=5624$/m)
+  const cfg = JSON.parse(fs.readFileSync(path.join(home, '.iris/config.json'), 'utf-8'))
+  assert.deepStrictEqual(
+    { k: cfg.node_api_key, u: cfg.user_id, a: cfg.api_url, pk: cfg.pusher_key, pc: cfg.pusher_cluster },
+    { k: NODE_KEY, u: 5624, a: 'https://freelabel.net', pk: 'pk', pc: 'us2' })
+  assert.strictEqual(p.machine.name, 'iris-machine-test')
+  assert.strictEqual(p.machine.kit, 'builder')
+  if (process.platform !== 'win32') {
+    for (const f of ['.iris/sdk/.env', '.iris/config.json', '.iris/machine.json']) assert.strictEqual(mode(path.join(home, f)), 0o600, f)
+    assert.strictEqual(mode(path.join(home, '.iris')), 0o700)
+  }
+})
+
+test('configure: never prints a secret', () => {
+  const home = tmp()
+  const r = spawnSync(process.execPath, [path.join(__dirname, '../rootfs/configure.js')], { env: { ...ENV, HOME: home, PATH: process.env.PATH }, encoding: 'utf-8' })
+  assert.strictEqual(r.status, 0, r.stderr)
+  const out = r.stdout + r.stderr
+  assert.ok(!out.includes(NODE_KEY) && !out.includes(SDK_KEY), out)
+  assert.match(out, /kit=builder/)
+})
+
+test('configure: a later boot without env keeps the files; a rotated node key drops the cached node id', () => {
+  const home = tmp()
+  main({ ...ENV, HOME: home }, home)
+  const cfgFile = path.join(home, '.iris/config.json')
+  const cfg = JSON.parse(fs.readFileSync(cfgFile, 'utf-8')); cfg.node_id = 'abc'
+  fs.writeFileSync(cfgFile, JSON.stringify(cfg))
+
+  main({ HOME: home }, home) // platform passed nothing this time
+  const kept = JSON.parse(fs.readFileSync(cfgFile, 'utf-8'))
+  assert.strictEqual(kept.node_api_key, NODE_KEY)
+  assert.strictEqual(kept.node_id, 'abc')
+  assert.match(fs.readFileSync(path.join(home, '.iris/sdk/.env'), 'utf-8'), new RegExp(SDK_KEY))
+  assert.strictEqual(JSON.parse(fs.readFileSync(path.join(home, '.iris/machine.json'), 'utf-8')).kit, 'builder')
+
+  main({ ...ENV, NODE_API_KEY: NODE_KEY + 'x', HOME: home }, home)
+  const rotated = JSON.parse(fs.readFileSync(cfgFile, 'utf-8'))
+  assert.strictEqual(rotated.node_api_key, NODE_KEY + 'x')
+  assert.ok(!('node_id' in rotated))
+})
+
+test('configure: an unknown kit falls back to none, with a warning', () => {
+  const p = plan({ ...ENV, IRIS_STARTER_KIT: 'gpu' })
+  assert.strictEqual(p.machine.kit, 'none')
+  assert.ok(p.warnings.some(w => /unknown IRIS_STARTER_KIT/.test(w)))
+  assert.ok(plan({}).warnings.length >= 3, 'missing credentials are reported')
+})
+
+test('every kit file is valid and every listed folder exists', () => {
+  for (const name of ['none', 'business', 'builder']) {
+    const kit = loadKit(name, KITS)
+    assert.ok(Array.isArray(kit.playbooks) && Array.isArray(kit.files))
+    for (const dir of kit.files) assert.ok(fs.existsSync(path.join(KITS, 'files', dir)), `${name}: files/${dir}`)
+    for (const pb of kit.playbooks) assert.match(pb, /^[a-z0-9-]+$/)
+  }
+})
+
+test('kit: files are added once and never overwrite; playbooks retry until they install', () => {
+  const home = tmp()
+  const calls = []
+  let failFirst = true
+  const install = (name) => {
+    calls.push(name)
+    if (name === 'genesis-sdk' && failFirst) { failFirst = false; return { ok: false, error: 'exit 1: network' } }
+    return { ok: true }
+  }
+  const r1 = applyKit('builder', home, { kitsDir: KITS, install })
+  assert.ok(fs.existsSync(path.join(home, 'projects/hello-app/hello.py')))
+  assert.ok(fs.existsSync(path.join(home, 'projects/welcome/README.md')))
+  assert.deepStrictEqual(r1.failed, ['genesis-sdk'])
+
+  // The customer edits a kit file; the next boot must not touch it.
+  fs.writeFileSync(path.join(home, 'projects/hello-app/hello.py'), 'mine')
+  calls.length = 0
+  const r2 = applyKit('builder', home, { kitsDir: KITS, install })
+  assert.deepStrictEqual(calls, ['genesis-sdk'], 'only the failed playbook is retried')
+  assert.deepStrictEqual(r2.failed, [])
+  assert.strictEqual(fs.readFileSync(path.join(home, 'projects/hello-app/hello.py'), 'utf-8'), 'mine')
+
+  calls.length = 0
+  applyKit('builder', home, { kitsDir: KITS, install })
+  assert.deepStrictEqual(calls, [], 'a complete kit does nothing')
+  const state = JSON.parse(fs.readFileSync(path.join(home, '.iris/machine/kit-state.json'), 'utf-8'))
+  assert.strictEqual(state.kits.builder.complete, true)
+})
+
+test('kit: none installs nothing; a bad kit name is refused', () => {
+  const home = tmp()
+  const r = applyKit('none', home, { kitsDir: KITS, install: () => { throw new Error('must not install') } })
+  assert.deepStrictEqual(r.installed, [])
+  assert.throws(() => applyKit('../etc', home, { kitsDir: KITS }), /bad kit name/)
+})
+
+test('shell scripts parse', () => {
+  for (const f of ['entrypoint.sh', 'supervisor.sh']) execFileSync('bash', ['-n', path.join(__dirname, '../rootfs', f)])
+})
