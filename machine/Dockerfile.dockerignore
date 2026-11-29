@@ -1,0 +1,16 @@
+# Used by `docker build -f machine/Dockerfile .` (BuildKit reads <Dockerfile>.dockerignore).
+.git
+**/node_modules
+daemon-data
+*.log
+.env
+**/.env
+test-results
+som/test-results
+**/__pycache__
+r1-devices.json
+youtube-auth.json
+som/youtube-auth.json
+instagram-auth-*.json
+native-imessage-state.json
+.uptime-monitor-state.json

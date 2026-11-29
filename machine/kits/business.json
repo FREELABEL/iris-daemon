@@ -1,0 +1,18 @@
+{
+  "name": "business",
+  "version": 1,
+  "title": "Business",
+  "description": "For running a business: pricing, bookkeeping, contracts and marketing playbooks, and a business folder to start in.",
+  "files": [
+    "base",
+    "business"
+  ],
+  "playbooks": [
+    "getting-started-with-iris",
+    "price-your-business",
+    "bills-to-books",
+    "iris-agreements",
+    "editorial-ad"
+  ],
+  "agents": []
+}
