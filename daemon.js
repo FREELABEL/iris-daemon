@@ -54,6 +54,7 @@ const net = require('net')
 const socketGuard = require('./daemon/socket-guard')
 const socketLock = require('./daemon/socket-lock')
 const { wireIpcConnection } = require('./lib/ipc-connection')
+const { maskKey } = require('./daemon/cli-bootstrap')
 
 const IRIS_DIR = path.join(os.homedir(), '.iris')
 const CONFIG_FILE = path.join(IRIS_DIR, 'config.json')
@@ -509,7 +510,8 @@ function startDaemon () {
     console.log(`│  Mode:     ${modeLabel.padEnd(35)}│`)
     console.log(`│  API:      ${config.apiUrl.substring(0, 35).padEnd(35)}│`)
     console.log(`│  Fallback: ${(config.apiUrlFallback || 'none').substring(0, 35).padEnd(35)}│`)
-    console.log(`│  Key:      ${config.apiKey.substring(0, 20)}...${' '.repeat(12)}│`)
+    // Never the key itself in the log (#194722): its kind and last 4 characters identify it.
+    console.log(`│  Key:      ${maskKey(config.apiKey).padEnd(35)}│`)
     console.log('└──────────────────────────────────────────────┘')
 
     const daemon = new Daemon(config)

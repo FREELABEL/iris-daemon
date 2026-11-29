@@ -51,6 +51,7 @@ const { startDeviceProbe, getDeviceReport } = require('./device-capabilities')
 const { IrisA2AExecutor, buildAgentCard } = require('./a2a-executor')
 const { runScript, clampTimeout } = require('./script-runner')
 const { tccFixOneLine } = require('./tcc-notice')
+const { cliBootstrapCommand, cliBootstrapEnv, redact } = require('./cli-bootstrap')
 const { ensureChromiumInstalled, chromiumInstalled } = require('../lib/playwright-setup')
 const { execSync, spawn } = require('child_process')
 const fs = require('fs')
@@ -2745,23 +2746,13 @@ LIMIT ${limit}
     console.log('[daemon] IRIS CLI not found — bootstrapping...')
 
     try {
-      // Download and run installer in silent mode (--only-code = just the binary)
-      const token = this.config.apiKey || ''
-      const userId = this._userId || '0'
-      const installCmd = [
-        'curl -fsSL https://heyiris.io/install-iris.sh',
-        '|',
-        'bash -s --',
-        '--only-code',
-        token ? `--token ${token}` : '',
-        userId !== '0' ? `--user-id ${userId}` : ''
-      ].filter(Boolean).join(' ')
-
-      execSync(installCmd, {
+      // Download and run installer in silent mode (--only-code = just the binary). No credential:
+      // the binary needs none, and the node key used to go here on the command line (#194722).
+      execSync(cliBootstrapCommand(), {
         encoding: 'utf-8',
         timeout: 120000,
         stdio: ['pipe', 'pipe', 'pipe'],
-        env: { ...process.env, NONINTERACTIVE: '1' }
+        env: cliBootstrapEnv(process.env)
       })
 
       if (fs.existsSync(irisCmd)) {
@@ -2770,7 +2761,7 @@ LIMIT ${limit}
         console.warn('[daemon] CLI install completed but binary not found — scripts using `iris` may fail')
       }
     } catch (err) {
-      console.warn(`[daemon] CLI bootstrap failed (non-blocking): ${err.message}`)
+      console.warn(`[daemon] CLI bootstrap failed (non-blocking): ${redact(err.message, [this.config.apiKey, process.env.NODE_API_KEY, process.env.IRIS_API_KEY])}`)
       console.warn('[daemon] Scripts using `iris` CLI will fail. Install manually: curl -fsSL https://heyiris.io/install-iris.sh | bash')
     }
   }
