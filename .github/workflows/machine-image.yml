@@ -1,0 +1,122 @@
+name: IRIS machine image
+
+# Builds machine/Dockerfile (the image every rented IRIS computer boots, epic #194772) and pushes
+# it to ghcr.io/freelabel/iris-machine.
+#
+#   tag machine-vX.Y.Z   -> :X.Y.Z and :latest, linux/amd64 + linux/arm64
+#   push to a branch     -> :branch-<branch> and :sha-<sha>, linux/amd64 (never :latest)
+#   manual dispatch      -> same as a branch push, optionally both architectures
+#   pull request         -> tests + an amd64 build, nothing pushed
+#
+# The platform boots `COMPUTE_NODE_IMAGE`; point it at a version tag, not :latest, in production.
+
+on:
+  push:
+    tags: ['machine-v*']
+    branches: ['**']
+    paths:
+      - 'machine/**'
+      - 'daemon/**'
+      - 'daemon.js'
+      - 'index.js'
+      - 'lib/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/workflows/machine-image.yml'
+  pull_request:
+    paths:
+      - 'machine/**'
+      - '.github/workflows/machine-image.yml'
+  workflow_dispatch:
+    inputs:
+      multiarch:
+        description: 'Also build linux/arm64'
+        type: boolean
+        default: false
+
+concurrency:
+  group: machine-image-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: ghcr.io/freelabel/iris-machine
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Machine tests (boot contract, starter kits, scripts parse)
+        run: node --test machine/test/machine.test.js tests/cli-bootstrap-no-key.test.js
+
+      - id: plan
+        name: Platforms and whether to push
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/machine-v* ]] || [[ "${{ inputs.multiarch }}" == "true" ]]; then
+            echo "platforms=linux/amd64,linux/arm64" >> "$GITHUB_OUTPUT"
+          else
+            echo "platforms=linux/amd64" >> "$GITHUB_OUTPUT"
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then echo "push=false" >> "$GITHUB_OUTPUT"; else echo "push=true" >> "$GITHUB_OUTPUT"; fi
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          # :latest ONLY from a machine-v* tag, never from a branch.
+          flavor: latest=false
+          tags: |
+            type=match,pattern=machine-v(.*),group=1
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/machine-v') }}
+            type=ref,event=branch,prefix=branch-
+            type=sha,prefix=sha-,enable=${{ github.event_name != 'pull_request' }}
+            type=ref,event=pr,prefix=pr-
+
+      - uses: docker/setup-qemu-action@v3
+        if: contains(steps.plan.outputs.platforms, 'arm64')
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        if: steps.plan.outputs.push == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build (and push)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: machine/Dockerfile
+          platforms: ${{ steps.plan.outputs.platforms }}
+          push: ${{ steps.plan.outputs.push == 'true' }}
+          load: ${{ steps.plan.outputs.push != 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            MACHINE_REVISION=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke — the binaries run and an unconfigured boot waits instead of crashing
+        run: |
+          ref="${{ env.IMAGE }}:sha-${GITHUB_SHA::7}"
+          [ "${{ steps.plan.outputs.push }}" = "true" ] || ref="$(echo '${{ steps.meta.outputs.tags }}' | head -1)"
+          docker run --rm --entrypoint /usr/local/bin/iris "$ref" --version
+          docker run --rm --entrypoint /usr/local/bin/iris-cli "$ref" --version
+          docker run -d --name smoke "$ref"
+          sleep 20
+          docker logs smoke 2>&1 | tee smoke.log
+          docker inspect -f '{{.State.Running}}' smoke | grep -q true
+          grep -q 'IRIS machine' smoke.log
+          docker exec smoke sh -c 'ps -o user= -p $(pgrep -f supervisor.sh | head -1)' | grep -q iris
+          docker rm -f smoke
