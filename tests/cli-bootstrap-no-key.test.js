@@ -5,7 +5,7 @@ const test = require('node:test')
 const assert = require('node:assert')
 const fs = require('fs')
 const path = require('path')
-const { cliBootstrapCommand, cliBootstrapEnv, redact } = require('../daemon/cli-bootstrap')
+const { cliBootstrapCommand, cliBootstrapEnv, redact, maskKey } = require('../daemon/cli-bootstrap')
 
 const NODE_KEY = 'node_live_' + 'k'.repeat(40)
 
@@ -37,6 +37,15 @@ test('a failure message is redacted before it is logged', () => {
   const msg = `Command failed: something ${NODE_KEY} went wrong`
   assert.strictEqual(redact(msg, [NODE_KEY]), 'Command failed: something [redacted] went wrong')
   assert.strictEqual(redact('short', ['abc']), 'short', 'short strings are not treated as secrets')
+})
+
+test('the startup banner shows the key kind and last 4 only', () => {
+  const key = 'node_live_abcdefghij1234567890abcdefghij1234567890'
+  assert.strictEqual(maskKey(key), 'node_live_…7890')
+  assert.strictEqual(maskKey(''), '(none)')
+  assert.strictEqual(maskKey('short'), '…', 'a short key shows nothing of itself')
+  const src = fs.readFileSync(path.join(__dirname, '..', 'daemon.js'), 'utf-8')
+  assert.doesNotMatch(src, /apiKey\.substring\(0, 20\)/)
 })
 
 test('daemon/index.js no longer builds a --token install command', () => {

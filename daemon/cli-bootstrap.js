@@ -38,4 +38,13 @@ function redact (text, secrets = []) {
   return out
 }
 
-module.exports = { cliBootstrapCommand, cliBootstrapEnv, redact, SECRET_ENV, INSTALLER_URL }
+// How a key may appear in a log: its kind (the prefix before the random part) and its last 4
+// characters. The startup banner used to print the first 20, which is half the random part.
+function maskKey (key) {
+  const k = String(key || '')
+  if (!k) return '(none)'
+  const kind = (k.match(/^([a-z]+_(?:live|test)_|[a-z]+_)/) || [''])[0]
+  return `${kind}…${k.length > kind.length + 8 ? k.slice(-4) : ''}`
+}
+
+module.exports = { cliBootstrapCommand, cliBootstrapEnv, redact, maskKey, SECRET_ENV, INSTALLER_URL }
