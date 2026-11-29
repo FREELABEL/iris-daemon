@@ -31,6 +31,9 @@ jobs:
       - name: Verify npm-script-backed tasks are shippable (catches missing discover/som scripts)
         run: node test/check-task-scripts.js
 
+      - name: the CLI re-install never carries the node key (#194722)
+        run: node --test tests/cli-bootstrap-no-key.test.js
+
       - name: a SOM dry run changes nothing (#191666)
         run: node --test som/tests/dry-run-guard.test.js
 
