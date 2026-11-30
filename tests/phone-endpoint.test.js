@@ -6,7 +6,7 @@ const http = require('http')
 const fs = require('fs')
 const os = require('os')
 const path = require('path')
-const { PhoneEndpoint, signToken, verifyToken, extractToken, readSettings, MAX_TTL_S } = require('../daemon/phone-endpoint')
+const { PhoneEndpoint, signToken, signToken2, verifyToken, decodeViewer, extractToken, readSettings, MAX_TTL_S } = require('../daemon/phone-endpoint')
 const { TunnelKeepAlive } = require('../daemon/tunnel-keepalive')
 
 // #194511 ADR-03 — the IRIS iPhone app reaches IRIS Desktop through a relay tunnel and this endpoint.
@@ -44,6 +44,59 @@ test('verifyToken: every way a token can be wrong, and reuse is fine', () => {
     ['no key yet', ok, { key: '' }, 'this node has no identity yet']
   ]
   for (const [name, t, o, want] of cases) assert.strictEqual(why(t, o), want, name)
+})
+
+// ---- hp2: the pass names the person (#194804) ----
+
+const VIEWER = { id: 615, name: 'Rashad Bernard', role: 'trusted', avatar: 'https://cdn.example.com/r.png' }
+const VIEWER_SEG = 'eyJpZCI6NjE1LCJuYW1lIjoiUmFzaGFkIEJlcm5hcmQiLCJyb2xlIjoidHJ1c3RlZCIsImF2YXRhciI6Imh0dHBzOi8vY2RuLmV4YW1wbGUuY29tL3IucG5nIn0'
+const seg = (o) => Buffer.from(JSON.stringify(o)).toString('base64url')
+
+test('the shared hp2 vector (same as fl-iris-api HivePhoneTokenTest; checked with openssl)', () => {
+  assert.strictEqual(seg(VIEWER), VIEWER_SEG)
+  assert.strictEqual(signToken2({ ...VECTOR, viewer: VIEWER }),
+    `hp2.01a10379-0c9f-73c5-bf83-157496a21589.1792043200.a1b2c3d4e5f60718293a4b5c.${VIEWER_SEG}.22c593090e9265e0f760268d312acedb657f24dd2fb75a5e0d7bd3346329d3fa`)
+})
+
+test('verifyToken hp2: verifies and returns the signed segment and who it is; every way it can be wrong', () => {
+  const ok = signToken2({ key: KEY, nodeId: NODE, now: NOW, viewer: VIEWER })
+  const v = verifyToken(ok, { key: KEY, nodeId: NODE, now: NOW })
+  assert.deepStrictEqual(v, { ok: true, exp: NOW / 1000 + 43200, viewer: VIEWER_SEG, who: VIEWER })
+  // hp1 still works, and carries nobody (the owner)
+  const v1 = verifyToken(signToken({ key: KEY, nodeId: NODE, now: NOW }), { key: KEY, nodeId: NODE, now: NOW })
+  assert.deepStrictEqual(v1, { ok: true, exp: NOW / 1000 + 43200, viewer: null, who: null })
+
+  const parts = ok.split('.')
+  const swapViewer = (o) => [...parts.slice(0, 4), seg(o), parts[5]].join('.')
+  const why = (t, o = {}) => verifyToken(t, { key: KEY, nodeId: NODE, now: NOW, ...o }).why
+  const signed = (viewer) => signToken2({ key: KEY, nodeId: NODE, now: NOW, viewer })
+  const cases = [
+    ['valid', ok, {}, undefined],
+    ['tampered viewer (owner role)', swapViewer({ ...VIEWER, role: 'owner' }), {}, 'bad signature'],
+    ['tampered viewer (another id)', swapViewer({ ...VIEWER, id: 193 }), {}, 'bad signature'],
+    ['viewer segment dropped', [...parts.slice(0, 4), parts[5]].join('.'), {}, 'not an IRIS phone token'],
+    ['hp1 prefix on an hp2 body', 'hp1' + ok.slice(3), {}, 'not an IRIS phone token'],
+    ['hp2 prefix on an hp1 body', 'hp2' + signToken({ key: KEY, nodeId: NODE, now: NOW }).slice(3), {}, 'not an IRIS phone token'],
+    ['expired', ok, { now: NOW + 12 * 3600e3 + 1000 }, 'token expired'],
+    ['13 h + 1 s ahead', signToken2({ key: KEY, nodeId: NODE, now: NOW, ttlS: MAX_TTL_S + 1, viewer: VIEWER }), {}, 'token lives too long'],
+    ['another node', ok, { nodeId: 'other' }, 'token is for another node'],
+    ['wrong key', ok, { key: 'wrong' }, 'bad signature'],
+    ['signed, id 0', signed({ ...VIEWER, id: 0 }), {}, 'bad viewer'],
+    ['signed, id a string', signed({ ...VIEWER, id: '615' }), {}, 'bad viewer'],
+    ['signed, id fractional', signed({ ...VIEWER, id: 6.5 }), {}, 'bad viewer'],
+    ['signed, empty name', signed({ ...VIEWER, name: ' ' }), {}, 'bad viewer'],
+    ['signed, name 121 chars', signed({ ...VIEWER, name: 'a'.repeat(121) }), {}, 'bad viewer'],
+    ['signed, role 33 chars', signed({ ...VIEWER, role: 'r'.repeat(33) }), {}, 'bad viewer'],
+    ['signed, role missing', signed({ id: 1, name: 'A' }), {}, 'bad viewer'],
+    ['signed, http avatar', signed({ ...VIEWER, avatar: 'http://x.example.com/a.png' }), {}, 'bad viewer'],
+    ['signed, not JSON', signed(Buffer.from('nope').toString('base64url')), {}, 'bad viewer'],
+    ['signed, an array', signed(seg([1, 2])), {}, 'bad viewer'],
+    ['signed, over 600 bytes', signed({ ...VIEWER, avatar: undefined, pad: 'x'.repeat(600) }), {}, 'bad viewer'],
+    ['signed, padding', signed(VIEWER_SEG + '='), {}, 'bad viewer'],
+    ['signed, 120 multi-byte chars is fine', signed({ ...VIEWER, avatar: undefined, name: '名'.repeat(120) }), {}, undefined]
+  ]
+  for (const [name, t, o, want] of cases) assert.strictEqual(why(t, o), want, name)
+  assert.deepStrictEqual(decodeViewer(seg({ id: 1, name: 'A', role: 'owner', extra: 'dropped' })), { id: 1, name: 'A', role: 'owner' })
 })
 
 test('extractToken: Basic iris:<t>, Bearer, ?iris_token= — and the query param is always stripped', () => {
@@ -158,6 +211,58 @@ test('a valid token: caller auth dropped, engine creds + Host added, body and qu
     assert.strictEqual(last.headers.host, `127.0.0.1:${enginePort}`)
     assert.ok(!JSON.stringify(last.headers).includes(token), 'the phone token never reaches the engine')
   }
+})
+
+test('X-Iris-Viewer: hp2 adds the signed segment; any x-iris-viewer* the client sent is stripped (hp1 and hp2)', { timeout: 10000 }, async (t) => {
+  const { port, eng, token } = await setup(t)
+  const hp2 = signToken2({ key: KEY, nodeId: NODE, viewer: VIEWER })
+  const forged = { 'X-Iris-Viewer': seg({ id: 193, name: 'Alex', role: 'owner' }), 'x-iris-viewer-id': '193', 'X-IRIS-VIEWER-ROLE': 'owner', 'x-iris-client': 'ios' }
+
+  // hp2, Basic (what the app sends): exactly the signed segment, nothing the phone claimed
+  let r = await get(port, '/session', { authorization: basic('iris', hp2), ...forged }, 'POST', '{}')
+  assert.strictEqual(r.status, 200)
+  let h = eng.seen.at(-1).headers
+  assert.strictEqual(h['x-iris-viewer'], VIEWER_SEG)
+  assert.deepStrictEqual(Object.keys(h).filter((k) => k.startsWith('x-iris-viewer')), ['x-iris-viewer'])
+  assert.strictEqual(h['x-iris-client'], 'ios', 'other headers pass through')
+
+  // hp1: no viewer header at all, and the forged ones are gone
+  r = await get(port, '/session', { authorization: `Bearer ${token}`, ...forged })
+  assert.strictEqual(r.status, 200)
+  h = eng.seen.at(-1).headers
+  assert.deepStrictEqual(Object.keys(h).filter((k) => k.startsWith('x-iris-viewer')), [])
+
+  // hp2 from the query, too
+  r = await get(port, `/file?path=a&iris_token=${encodeURIComponent(hp2)}`, forged)
+  assert.strictEqual(r.status, 200)
+  assert.strictEqual(eng.seen.at(-1).headers['x-iris-viewer'], VIEWER_SEG)
+
+  // a tampered hp2 never reaches the engine
+  const n = eng.seen.length
+  const p = hp2.split('.')
+  p[4] = seg({ ...VIEWER, role: 'owner' })
+  assert.strictEqual((await get(port, '/session', { authorization: `Bearer ${p.join('.')}` })).status, 401)
+  assert.strictEqual(eng.seen.length, n)
+})
+
+test('X-Iris-Viewer on the WebSocket upgrade: added for hp2, forged copies stripped for hp1 and hp2', { timeout: 10000 }, async (t) => {
+  const { port, eng, token } = await setup(t)
+  const hp2 = signToken2({ key: KEY, nodeId: NODE, viewer: VIEWER })
+  const forged = { 'x-iris-viewer': seg({ id: 193, name: 'Alex', role: 'owner' }), 'X-Iris-Viewer-Name': 'Alex' }
+
+  let r = await upgrade(port, `/pty/abc/connect?iris_token=${encodeURIComponent(hp2)}`, forged)
+  assert.strictEqual(r.status, 101)
+  let h = eng.seen.at(-1).headers
+  assert.strictEqual(eng.seen.at(-1).upgrade, true)
+  assert.strictEqual(h['x-iris-viewer'], VIEWER_SEG)
+  assert.deepStrictEqual(Object.keys(h).filter((k) => k.startsWith('x-iris-viewer')), ['x-iris-viewer'])
+  r.socket.destroy()
+
+  r = await upgrade(port, `/pty/abc/connect?iris_token=${encodeURIComponent(token)}`, forged)
+  assert.strictEqual(r.status, 101)
+  h = eng.seen.at(-1).headers
+  assert.deepStrictEqual(Object.keys(h).filter((k) => k.startsWith('x-iris-viewer')), [])
+  r.socket.destroy()
 })
 
 test('?iris_token= works and is stripped before forwarding', { timeout: 10000 }, async (t) => {
@@ -311,11 +416,11 @@ test('switch and heartbeat report: off by default, explicit when off, engine run
   const off = new PhoneEndpoint({ getKey: () => KEY, getNodeId: () => NODE, home: none, now: () => NOW, log: () => {} })
   off.tick()
   assert.strictEqual(off.server, null, 'nothing listens while off')
-  assert.deepStrictEqual(off.report(), { enabled: false, url: null, engine: 'stopped', updated_at: new Date(NOW).toISOString() })
+  assert.deepStrictEqual(off.report(), { enabled: false, url: null, engine: 'stopped', hp2: true, updated_at: new Date(NOW).toISOString() })
 
   const { ep, home } = await setup(t)
   const r = ep.report()
-  assert.deepStrictEqual({ ...r, updated_at: undefined }, { enabled: true, url: 'https://box-phone.t.heyiris.io', engine: 'running', updated_at: undefined })
+  assert.deepStrictEqual({ ...r, updated_at: undefined }, { enabled: true, url: 'https://box-phone.t.heyiris.io', engine: 'running', hp2: true, updated_at: undefined })
   assert.ok(!Number.isNaN(Date.parse(r.updated_at)))
   fs.writeFileSync(path.join(home, '.iris', 'remote-access.json'), JSON.stringify({ allow: false }))
   assert.strictEqual(ep.report().enabled, false, 'remote access off: the platform must not hand out tokens for it')
