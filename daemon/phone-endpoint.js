@@ -10,9 +10,17 @@
  * The relay has no auth of its own: whatever listens behind a tunnel is on the public internet. So
  * this server passes NOTHING to the engine without a token the platform signed for this node:
  *
- *   hp1.<nodeId>.<expUnix>.<nonce>.<hex hmac-sha256(nodeApiKey, "hp1|nodeId|exp|nonce")>
+ *   hp2.<nodeId>.<expUnix>.<nonce>.<viewer>.<hex hmac-sha256(nodeApiKey, "hp2|nodeId|exp|nonce|viewer")>
+ *   hp1.<nodeId>.<expUnix>.<nonce>.<hex hmac-sha256(nodeApiKey, "hp1|nodeId|exp|nonce")>   (older API)
  *
- * `POST /api/v6/nodes/{id}/phone-token` issues it, to the node's owner only, for 12 h. Unlike hv1
+ * `POST /api/v6/nodes/{id}/phone-token` issues it, to the node's owner or a trusted share, for 12 h.
+ *
+ * WHO IS CONNECTING (#194804). hp1 names the machine only, so everything reached the engine as the
+ * owner. hp2 also signs <viewer>: base64url (no padding) of {"id":<int>,"name":"…","role":"owner"|
+ * "<share role>","avatar":"https://…"?}, taken by the platform from its database. The relay passes
+ * that segment, byte for byte, to the engine as `X-Iris-Viewer`. Every inbound header whose name
+ * starts with `x-iris-viewer` is deleted first, on every request, hp1 or hp2, so a phone can never
+ * claim an identity. An hp1 pass (old API, old app) still works: no viewer header, i.e. the owner. Unlike hv1
  * (inference-endpoint.js) it is reusable until it expires: a phone makes many requests and holds an
  * event stream. The key is the node's api_key, read live because a healed node rotates it.
  *
@@ -38,6 +46,10 @@ const { desktopEngines } = require('../lib/engine-auth')
 const { remoteAccessAllowed, remoteAccessFile } = require('./remote-access')
 
 const PREFIX = 'hp1'
+const PREFIX2 = 'hp2'
+const VIEWER_HEADER = 'x-iris-viewer'
+// The platform caps the viewer JSON at 600 bytes; base64 of that is 800 characters.
+const VIEWER_MAX_BYTES = 600
 // The platform issues 12 h; an hour of clock skew is tolerated, nothing longer.
 const MAX_TTL_S = 13 * 3600
 const DEFAULTS = { enabled: false, port: 3291, url: null }
@@ -72,12 +84,55 @@ function signToken ({ key, nodeId, ttlS = 12 * 3600, now = Date.now(), nonce = c
   return `${PREFIX}.${nodeId}.${exp}.${nonce}.${mac(key, nodeId, exp, nonce)}`
 }
 
-/** Check a token. Returns {ok:true, exp} or {ok:false, why}. Never throws. Reusable: no nonce book. */
+const mac2 = (key, nodeId, exp, nonce, viewer) =>
+  crypto.createHmac('sha256', key).update(`${PREFIX2}|${nodeId}|${exp}|${nonce}|${viewer}`).digest('hex')
+
+const b64url = (s) => Buffer.from(s, 'utf8').toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+
+/** An hp2 pass, as the platform mints it (mirrored in fl-iris-api HivePhone::tokenFor). For tests. */
+function signToken2 ({ key, nodeId, viewer, ttlS = 12 * 3600, now = Date.now(), nonce = crypto.randomBytes(12).toString('hex') }) {
+  const exp = Math.floor(now / 1000) + ttlS
+  const seg = typeof viewer === 'string' ? viewer : b64url(JSON.stringify(viewer))
+  return `${PREFIX2}.${nodeId}.${exp}.${nonce}.${seg}.${mac2(key, nodeId, exp, nonce, seg)}`
+}
+
+/**
+ * The viewer segment of a SIGNED hp2 pass, decoded and checked: {id, name, role, avatar?} or null.
+ * id a positive integer, name a non-empty string of at most 120 characters, role a non-empty string
+ * of at most 32, avatar (optional) an https URL of at most 300. Checked even though it is signed:
+ * the engine trusts this header, so what reaches it has one shape.
+ */
+function decodeViewer (seg) {
+  if (typeof seg !== 'string' || !/^[A-Za-z0-9_-]+$/.test(seg) || seg.length > Math.ceil(VIEWER_MAX_BYTES * 4 / 3)) return null
+  const buf = Buffer.from(seg.replace(/-/g, '+').replace(/_/g, '/'), 'base64')
+  if (!buf.length || buf.length > VIEWER_MAX_BYTES) return null
+  let v
+  try { v = JSON.parse(buf.toString('utf8')) } catch { return null }
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null
+  if (!Number.isSafeInteger(v.id) || v.id <= 0) return null
+  if (typeof v.name !== 'string' || !v.name.trim() || [...v.name].length > 120) return null
+  if (typeof v.role !== 'string' || !v.role || v.role.length > 32) return null
+  const out = { id: v.id, name: v.name, role: v.role }
+  if (v.avatar !== undefined && v.avatar !== null) {
+    if (typeof v.avatar !== 'string' || v.avatar.length > 300 || !/^https:\/\//.test(v.avatar)) return null
+    out.avatar = v.avatar
+  }
+  return out
+}
+
+/**
+ * Check a token. Returns {ok:true, exp, viewer, who} or {ok:false, why}. Never throws. Reusable:
+ * no nonce book. `viewer` is the hp2 segment exactly as signed (null for hp1, i.e. the owner);
+ * `who` is it decoded.
+ */
 function verifyToken (token, { key, nodeId, now = Date.now() }) {
   if (!key || !nodeId) return { ok: false, why: 'this node has no identity yet' }
   const parts = String(token || '').split('.')
-  if (parts.length !== 5 || parts[0] !== PREFIX) return { ok: false, why: 'not an IRIS phone token' }
-  const [, tNode, tExp, nonce, sig] = parts
+  const v2 = parts.length === 6 && parts[0] === PREFIX2
+  if (!v2 && (parts.length !== 5 || parts[0] !== PREFIX)) return { ok: false, why: 'not an IRIS phone token' }
+  const [, tNode, tExp, nonce] = parts
+  const viewer = v2 ? parts[4] : null
+  const sig = parts[parts.length - 1]
   if (tNode !== String(nodeId)) return { ok: false, why: 'token is for another node' }
   const exp = /^\d+$/.test(tExp) ? Number(tExp) : NaN
   const nowS = Math.floor(now / 1000)
@@ -85,9 +140,12 @@ function verifyToken (token, { key, nodeId, now = Date.now() }) {
   if (exp > nowS + MAX_TTL_S) return { ok: false, why: 'token lives too long' }
   if (!/^[a-f0-9]{16,64}$/.test(nonce)) return { ok: false, why: 'bad nonce' }
   const a = Buffer.from(String(sig), 'utf8')
-  const b = Buffer.from(mac(key, tNode, exp, nonce), 'utf8')
+  const b = Buffer.from(v2 ? mac2(key, tNode, exp, nonce, viewer) : mac(key, tNode, exp, nonce), 'utf8')
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return { ok: false, why: 'bad signature' }
-  return { ok: true, exp }
+  if (!v2) return { ok: true, exp, viewer: null, who: null }
+  const who = decodeViewer(viewer)
+  if (!who) return { ok: false, why: 'bad viewer' }
+  return { ok: true, exp, viewer, who }
 }
 
 /**
@@ -138,12 +196,20 @@ function refuseSocket (socket, status, body) {
   } catch {}
 }
 
-/** The request headers for the engine: the caller's, minus its credentials and hop-by-hop, plus ours. */
-function forwardHeaders (headers, engine, port) {
+/**
+ * The request headers for the engine: the caller's, minus its credentials, hop-by-hop and ANY
+ * x-iris-viewer* header it sent, plus ours — and, for an hp2 pass, X-Iris-Viewer as signed.
+ */
+function forwardHeaders (headers, engine, port, viewer = null) {
   const out = {}
-  for (const [k, v] of Object.entries(headers)) if (!HOP.has(k.toLowerCase())) out[k] = v
+  for (const [k, v] of Object.entries(headers)) {
+    const lk = k.toLowerCase()
+    if (HOP.has(lk) || lk.startsWith(VIEWER_HEADER)) continue
+    out[k] = v
+  }
   out.host = `127.0.0.1:${port}`
   out.authorization = engine.authorization
+  if (viewer) out[VIEWER_HEADER] = viewer
   return out
 }
 
@@ -162,7 +228,7 @@ function createHandlers ({ getKey, getNodeId, settings, allowed, engine, now = (
     if (!v.ok) { log(`refused: ${v.why}`); return { status: 401, body: { error: 'unauthorized', message: v.why } } }
     const e = engine()
     if (!e) return { status: 503, body: { error: 'desktop_not_running' } }
-    return { engine: e, port: Number(e.base.split(':').pop()), url }
+    return { engine: e, port: Number(e.base.split(':').pop()), url, viewer: v.viewer }
   }
 
   function request (req, res) {
@@ -184,7 +250,7 @@ function createHandlers ({ getKey, getNodeId, settings, allowed, engine, now = (
     const g = gate(req)
     if (g.status) return send(res, g.status, g.body, origin)
 
-    const up = http.request({ host: '127.0.0.1', port: g.port, method: req.method, path: g.url, headers: forwardHeaders(req.headers, g.engine, g.port) })
+    const up = http.request({ host: '127.0.0.1', port: g.port, method: req.method, path: g.url, headers: forwardHeaders(req.headers, g.engine, g.port, g.viewer) })
     up.on('response', (ur) => {
       const headers = {}
       for (const [k, v] of Object.entries(ur.headers)) if (!HOP.has(k)) headers[k] = v
@@ -207,7 +273,7 @@ function createHandlers ({ getKey, getNodeId, settings, allowed, engine, now = (
     socket.on('error', () => {})
     const g = gate(req)
     if (g.status) return refuseSocket(socket, g.status, g.body)
-    const headers = forwardHeaders(req.headers, g.engine, g.port)
+    const headers = forwardHeaders(req.headers, g.engine, g.port, g.viewer)
     headers.connection = 'Upgrade'
     headers.upgrade = req.headers.upgrade
     let head1 = `${req.method} ${g.url} HTTP/1.1\r\n`
@@ -312,4 +378,4 @@ class PhoneEndpoint {
   }
 }
 
-module.exports = { PhoneEndpoint, createHandlers, verifyToken, signToken, extractToken, readSettings, settingsFile, MAX_TTL_S, APP_ORIGINS, HEALTH }
+module.exports = { PhoneEndpoint, createHandlers, verifyToken, signToken, signToken2, decodeViewer, forwardHeaders, extractToken, readSettings, settingsFile, MAX_TTL_S, APP_ORIGINS, HEALTH }
