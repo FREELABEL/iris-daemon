@@ -105,6 +105,8 @@ test('extractToken: Basic iris:<t>, Bearer, ?iris_token= — and the query param
   // The app's "Connect by address" sends the engine's own username, opencode (#194511): an hp1 pass
   // there is taken (it is verified like any other); anything else under opencode is not a token.
   assert.strictEqual(extractToken({ authorization: basic('opencode', 'hp1.a') }, '/x').token, 'hp1.a')
+  // The same path with the hp2 pass the platform mints since #194804 (it refused every phone after the rollout).
+  assert.strictEqual(extractToken({ authorization: basic('opencode', 'hp2.a') }, '/x').token, 'hp2.a')
   assert.strictEqual(extractToken({ authorization: basic('opencode', 'the-engine-password') }, '/x').token, null)
   assert.strictEqual(extractToken({ authorization: basic('someone', 'hp1.a') }, '/x').token, null)
   assert.deepStrictEqual(extractToken({}, '/pty/1/connect?iris_token=hp1.c&directory=%2Ftmp%2Fa%20b'), { token: 'hp1.c', url: '/pty/1/connect?directory=%2Ftmp%2Fa%20b' })
