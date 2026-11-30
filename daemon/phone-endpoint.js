@@ -373,6 +373,9 @@ class PhoneEndpoint {
       enabled: on,
       url: on ? s.url : null,
       engine: liveDesktopEngine(this.home) ? 'running' : 'stopped',
+      // This daemon verifies hp2 passes (#194804). The platform mints hp2 only for a machine that
+      // says so, so a phone reaching an older daemon still gets an hp1 it can use.
+      hp2: true,
       updated_at: new Date(this.now()).toISOString()
     }
   }
