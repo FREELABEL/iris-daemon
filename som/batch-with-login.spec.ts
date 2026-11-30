@@ -49,6 +49,12 @@ const STRATEGY_ALIASES: Record<string, string> = {
 };
 const rawStrategy = process.env.STRATEGY || 'AI Course | V3';
 const STRATEGY_NAME = STRATEGY_ALIASES[rawStrategy.toLowerCase()] || rawStrategy;
+// #194809 A/B: "<STRATEGY_NAME> · A|B|C" siblings on the board are variants. Each lead is sent one of them
+// (stable per lead id), and the variant's full name is what gets journalled and recorded, so reports split by it.
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const variants = require('./helpers/variants');
+let ALL_TEMPLATES: any[] = [];
+const strategyFor = (leadId: any): string => variants.pickStrategyName(ALL_TEMPLATES, STRATEGY_NAME, leadId);
 const DRY_RUN = process.env.DRY_RUN === '1' || process.env.DRY_RUN === 'true';
 const PERSONALIZE = process.env.PERSONALIZE === '1' || process.env.PERSONALIZE === 'true';
 const VARY = process.env.VARY !== '0' && process.env.VARY !== 'false'; // Default: true (vary enabled)
@@ -308,7 +314,7 @@ const promoteToContacted = async (api: any, leadId: number | null | undefined, o
 const journalOutcome = (leadId: number | null | undefined, outcome: string, kind?: string) => {
   if (!leadId || DRY_RUN || outcome === 'dry-run') return;
   try {
-    dmGuard.writeOutcome(JOURNAL, { leadId, account: JOURNAL_ACCOUNT, campaign: STRATEGY_NAME, boardId: BOARD_ID, outcome, kind });
+    dmGuard.writeOutcome(JOURNAL, { leadId, account: JOURNAL_ACCOUNT, campaign: strategyFor(leadId), boardId: BOARD_ID, outcome, kind });
   } catch (e: any) { console.log(`  ⚠ journal not written: ${e.message}`); }
 };
 
@@ -325,9 +331,15 @@ test(`Batch Outreach — Board ${BOARD_ID} / ${STRATEGY_NAME}`, async ({ page, c
   try {
     const tRes = await fetch(`${process.env.IRIS_FL_API_URL || 'https://raichu.heyiris.io'}/api/v1/bloqs/${BOARD_ID}/outreach-strategy-templates`,
       { headers: { Authorization: `Bearer ${TOKEN}`, Accept: 'application/json' } });
-    if (tRes.ok) { const tj: any = await tRes.json(); approvedSteps = exactText.strategySteps(tj?.data?.templates || tj?.templates || [], STRATEGY_NAME); }
+    if (tRes.ok) {
+      const tj: any = await tRes.json();
+      ALL_TEMPLATES = tj?.data?.templates || tj?.templates || [];
+      approvedSteps = exactText.strategySteps(ALL_TEMPLATES, STRATEGY_NAME);
+    }
   } catch { /* exact mode then skips each lead rather than sending unapproved text */ }
   {
+    const vs = variants.variantsFor(ALL_TEMPLATES, STRATEGY_NAME);
+    if (vs.length) console.log(`   A/B: ${vs.length} variants — ${vs.map((t: any) => t.name).join(' | ')} (base not sent)`);
     const m = exactText.exactTextMode({ step: approvedSteps[0] || null });
     if (m.exact) console.log(`   Mode: EXACT TEXT (${m.source}) — Vary It skipped, the approved text is sent as written`);
   }
@@ -989,9 +1001,11 @@ test(`Batch Outreach — Board ${BOARD_ID} / ${STRATEGY_NAME}`, async ({ page, c
             const stratData = (await stratRes.json()) as any;
             const templates = stratData.data?.templates || [];
             // Find matching strategy by name
-            const strat = templates.find((t: any) => t.name === STRATEGY_NAME);
+            const leadStrategy = variants.pickStrategyName(templates, STRATEGY_NAME, leadId);
+            const strat = templates.find((t: any) => t.name === leadStrategy);
+            if (leadStrategy !== STRATEGY_NAME) console.log(`  A/B variant: "${leadStrategy}"`);
             if (strat?.steps?.[0]) {
-              apiStep = exactText.strategySteps([strat], STRATEGY_NAME)[0] || strat.steps[0];
+              apiStep = exactText.strategySteps([strat], leadStrategy)[0] || strat.steps[0];
               scriptText = apiStep.instructions || '';
               stepAiPrompt = apiStep.ai_prompt || strat.variation_prompt || '';
               console.log(`  Strategy script: "${scriptText.substring(0, 60)}..."`);
@@ -1403,7 +1417,7 @@ test(`Batch Outreach — Board ${BOARD_ID} / ${STRATEGY_NAME}`, async ({ page, c
               results.sent++; apiDryRunTyped = true;
             } else {
               // Written before the click and it throws if it cannot be: a crash from here on must not re-send (#192164).
-              dmGuard.writeIntent(JOURNAL, { leadId, account: JOURNAL_ACCOUNT, campaign: STRATEGY_NAME, boardId: BOARD_ID });
+              dmGuard.writeIntent(JOURNAL, { leadId, account: JOURNAL_ACCOUNT, campaign: strategyFor(leadId), boardId: BOARD_ID });
               apiSubmitted = true;
               const sendBtn = igPage.locator('button:has-text("Send"):not([disabled])').first();
               if (await sendBtn.isVisible({ timeout: 3000 }).catch(() => false)) {
@@ -1433,7 +1447,7 @@ test(`Batch Outreach — Board ${BOARD_ID} / ${STRATEGY_NAME}`, async ({ page, c
                       const rr = await apiClient.recordDmSent(leadId, {
                         message: msg,
                         channel_account: IG_ACCOUNT,
-                        campaign_name: STRATEGY_NAME,
+                        campaign_name: strategyFor(leadId),
                         bloq_id: BOARD_ID,
                         ig_handle: igHandle,
                         step_index: 0,
@@ -1760,7 +1774,7 @@ test(`Batch Outreach — Board ${BOARD_ID} / ${STRATEGY_NAME}`, async ({ page, c
       if (outreachState === 'has-steps') {
         console.log('→ Strategy already applied, detecting current step...');
       } else {
-        const applied = await applyTargetStrategy(page, { dryRun: DRY_RUN, strategyName: STRATEGY_NAME, outreachState });
+        const applied = await applyTargetStrategy(page, { dryRun: DRY_RUN, strategyName: strategyFor(rowAttrs.id), outreachState });
         if (applied === 'dry-run') {
           // Without the strategy there are no steps and no message to read, so this lead's preview ends here (#191666).
           results.sent++; // count as "would have sent"
@@ -1940,7 +1954,9 @@ test(`Batch Outreach — Board ${BOARD_ID} / ${STRATEGY_NAME}`, async ({ page, c
       }
 
       // ── 6. PERSONALIZE or VARY ── (skipped in exact mode, #192413)
-      const uiStep = approvedSteps[typeof targetStepIndex === 'number' ? targetStepIndex : 0] || null;
+      const uiStep = (variants.variantsFor(ALL_TEMPLATES, STRATEGY_NAME).length
+        ? exactText.strategySteps(ALL_TEMPLATES, strategyFor(rowAttrs.id))
+        : approvedSteps)[typeof targetStepIndex === 'number' ? targetStepIndex : 0] || null;
       const uiExact = exactText.exactTextMode({ step: uiStep });
       if (uiExact.exact) {
         console.log(`→ Skipping Vary It (exact text: ${uiExact.source})`);
@@ -2487,7 +2503,7 @@ test(`Batch Outreach — Board ${BOARD_ID} / ${STRATEGY_NAME}`, async ({ page, c
                   dryRunTyped = true;
                 } else {
                   // Written before the click and it throws if it cannot be: a crash from here on must not re-send (#192164).
-                  dmGuard.writeIntent(JOURNAL, { leadId: rowAttrs.id, account: JOURNAL_ACCOUNT, campaign: STRATEGY_NAME, boardId: BOARD_ID });
+                  dmGuard.writeIntent(JOURNAL, { leadId: rowAttrs.id, account: JOURNAL_ACCOUNT, campaign: strategyFor(rowAttrs.id), boardId: BOARD_ID });
                   uiSubmitted = true;
                   // Click Send button or press Enter
                   const sendBtn = igPage.locator('button:has-text("Send"):not([disabled])').first();
@@ -2519,7 +2535,7 @@ test(`Batch Outreach — Board ${BOARD_ID} / ${STRATEGY_NAME}`, async ({ page, c
                           const rr = await apiClient.recordDmSent(rowAttrs.id, {
                             message: dmText,
                             channel_account: IG_ACCOUNT,
-                            campaign_name: STRATEGY_NAME,
+                            campaign_name: strategyFor(rowAttrs.id),
                             bloq_id: BOARD_ID,
                             ig_handle: rowAttrs.igHandle,
                             step_index: typeof targetStepIndex === 'number' ? targetStepIndex : 0,
