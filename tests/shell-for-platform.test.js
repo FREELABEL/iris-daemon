@@ -91,7 +91,7 @@ test('a non-ENOENT failure is NOT relabelled as a missing shell', () => {
 // platform too, not just the interpreter.
 // ---------------------------------------------------------------------------
 
-const { scriptFor } = require('../lib/shell-for-platform')
+const { scriptFor, interpreterFor } = require('../lib/shell-for-platform')
 
 test('posix script: .sh run by bash', () => {
   const s = scriptFor('/tmp/wk', 'echo hi', 'darwin')
@@ -109,7 +109,8 @@ test('win32 script: a .cmd run by cmd.exe — NOT a .sh run by bash', () => {
   assert.match(s.scriptPath, /\.cmd$/)
   assert.notStrictEqual(s.cmd, '/bin/bash')
   assert.match(s.cmd, /cmd\.exe$/i)
-  assert.strictEqual(unwrap(s.args[s.args.length - 1]), s.scriptPath, 'the script is the final argument')
+  // What cmd.exe runs once /s has stripped the outer quotes (#195046) — see cmdRuns below.
+  assert.strictEqual(unwrap(unwrap(s.args[s.args.length - 1])), s.scriptPath, 'the script is the final argument')
   assert.strictEqual(s.mode, null, 'Windows has no exec bit to set; chmod would be a no-op or throw')
 })
 
@@ -124,4 +125,55 @@ test('win32 script suppresses command echo', () => {
 test('scriptFor places the script inside the workspace it was given', () => {
   const s = scriptFor('/tmp/wk-abc', 'echo hi', 'linux')
   assert.ok(s.scriptPath.startsWith('/tmp/wk-abc'), 'must not write outside the task workspace')
+})
+
+// #195046 — `iris hive run` failed on every command on a Windows account whose name has a space.
+// cmd.exe with /s /c removes EXACTLY the first quote and the last quote of the line, then runs
+// the rest as typed. This is that rule, and what cmd.exe then takes as the program to run.
+const cmdRuns = (args) => {
+  const i = args.indexOf('/c')
+  let line = args.slice(i + 1).join(' ')
+  if (line.startsWith('"')) {
+    const last = line.lastIndexOf('"')
+    line = line.slice(1, last) + line.slice(last + 1)
+  }
+  const program = line.startsWith('"') ? line.slice(1, line.indexOf('"', 1)) : line.split(' ')[0]
+  return { line, program }
+}
+
+const SPACED = 'C:\\Users\\First Last\\.iris\\workspaces\\t-1'
+
+test('#195046: a hive run script under a home with a space is run by its full path', () => {
+  const s = scriptFor(SPACED, 'echo hi', 'win32')
+  const seen = cmdRuns(s.args)
+  assert.strictEqual(seen.program, `${SPACED}\\task-script.cmd`, `cmd.exe would run "${seen.program}"`)
+  assert.strictEqual(s.spawnOptions.windowsVerbatimArguments, true, 'Node must not re-quote the line')
+})
+
+test('#195046: the old single pair of quotes is exactly what broke', () => {
+  const old = ['/d', '/s', '/c', `"${SPACED}\\task-script.cmd"`]
+  assert.strictEqual(cmdRuns(old).program, 'C:\\Users\\First')
+})
+
+test('#195046: a .cmd file with arguments, under a spaced path — path and args survive /s', () => {
+  const { cmdFileArgs } = require('../lib/shell-for-platform')
+  const i = interpreterFor('.cmd', 'win32')
+  assert.strictEqual(typeof i.argsFor, 'function')
+  assert.strictEqual(i.spawnOptions.windowsVerbatimArguments, true)
+  const args = i.argsFor(`${SPACED}\\run me.cmd`, ['--name', 'Ada Lovelace', 'plain'])
+  const seen = cmdRuns(args)
+  assert.strictEqual(seen.program, `${SPACED}\\run me.cmd`)
+  assert.strictEqual(seen.line, `"${SPACED}\\run me.cmd" --name "Ada Lovelace" plain`)
+  // A path without spaces is still quoted — harmless, and one rule is easier to trust.
+  assert.strictEqual(cmdRuns(cmdFileArgs('C:\\wk\\x.cmd')).program, 'C:\\wk\\x.cmd')
+})
+
+test('#195046: unknown extensions on Windows take the same quoted line', () => {
+  const i = interpreterFor('.exe', 'win32')
+  assert.strictEqual(cmdRuns(i.argsFor(`${SPACED}\\tool.exe`, [])).program, `${SPACED}\\tool.exe`)
+})
+
+test('#195046: free-form commands are unchanged — the operator\'s own quoting stands', () => {
+  const plan = shellFor('git commit -m "a b"', 'win32')
+  assert.strictEqual(cmdRuns(plan.args).line, 'git commit -m "a b"')
 })

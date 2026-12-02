@@ -4783,7 +4783,11 @@ exit 1
             const interp = interpreterFor(ext)
             if (interp.unsupported) { reject(new Error(interp.reason)); return }
             cmd = interp.cmd
-            args = [...interp.args, fullScriptPath, ...(task.config?.args || [])]
+            // cmd.exe files build their whole line, quoted for /s (#195046 — a space in the path).
+            args = interp.argsFor
+              ? interp.argsFor(fullScriptPath, task.config?.args || [])
+              : [...interp.args, fullScriptPath, ...(task.config?.args || [])]
+            if (interp.spawnOptions) spawnOptions = interp.spawnOptions
           }
 
           // Optional cwd override (also sandboxed)
