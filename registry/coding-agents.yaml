@@ -78,6 +78,19 @@ agents:
     acp: { command: [iris, acp], install: "curl -fsSL https://heyiris.io/install | bash" }
     verified: "iris-daemon lib/desktop-sessions.js (#190648)"
 
+  - id: grok
+    name: Grok Build
+    vendor: xAI
+    aliases: [grok, grok-build, grok_build, grok-cli, grok_cli, grok-bot, grok_bot]
+    mark: grok
+    status: list_only
+    sessions:
+      collector: grok
+      store: { base: "~/.grok/sessions", env: GROK_HOME, pattern: "<encoded-cwd>/<session-id>/summary.json + updates.jsonl", format: jsonl }
+      can: [list]
+    acp: { command: [grok, agent, stdio], install: "curl -fsSL https://x.ai/cli/install.sh | bash" }
+    verified: "xai-org/grok-build source (session/persistence.rs, xai-grok-config paths.rs), read 2026-12-01 for lib/grok-sessions.js; not yet checked against a live install"
+
   - id: gemini_cli
     name: Gemini CLI
     vendor: Google
