@@ -20,6 +20,17 @@
 #   sessions.can         what IRIS can do with a session: list, history, live, message, answer
 #   acp           how `iris acp run` starts it, if it speaks the Agent Client Protocol
 #   verified      where the storage facts came from, and when — or false if nobody has checked
+#   processes     how a RUNNING session is recognised in the process list (#195015). Executable and
+#                 arguments only — never a window title. Checked in this order across all agents:
+#                   bundles  a path fragment of an app bundle / install dir (IRIS.app, \IRIS\) — wins
+#                            over bins, so IRIS's sidecar is IRIS whatever the binary is called
+#                   bins     executable basenames (.exe stripped on Windows)
+#                   scripts  npm package paths a node/bun/deno process runs (…/@openai/codex/…)
+#                 `exclude` lists path fragments of same-named programs that are NOT the tool.
+#                 `engine` lists subcommands that start a server rather than a session; `skip` lists
+#                 subcommands that are not sessions at all (`claude mcp`, `iris hive …`). For a tool
+#                 whose CLI is much wider than its agent (iris), `session` lists the ONLY subcommands that
+#                 are sessions; anything else is skipped.
 
 version: 1
 
@@ -35,7 +46,13 @@ agents:
       store: { base: "~/.claude/projects", env: CLAUDE_CONFIG_DIR, pattern: "<project-slug>/<session-id>.jsonl", format: jsonl }
       can: [list, history, message, answer]
     acp: { command: [claude-agent-acp], install: "npm install -g @agentclientprotocol/claude-agent-acp" }
-    verified: "iris-daemon index.js /api/sessions/claude-code + lib/claude-session-name.js; read on 2026-11-26"
+    processes:
+      bins: [claude]
+      scripts: ["@anthropic-ai/claude-code"]
+      # The Claude desktop app (macOS Claude.app, Windows %LOCALAPPDATA%\AnthropicClaude) is not Claude Code.
+      exclude: ["/Claude.app/", "\\AnthropicClaude\\"]
+      skip: [mcp, config, doctor, update, upgrade, install, setup-token, migrate-installer, plugin, --version, -v, --help, -h]
+    verified: "iris-daemon index.js /api/sessions/claude-code + lib/claude-session-name.js; read on 2026-11-26. Live registry ~/.claude/sessions/<pid>.json read on a live 2.1.334 install 2026-12-02 (#195015)"
 
   - id: codex
     name: Codex CLI
@@ -48,20 +65,32 @@ agents:
       store: { base: "~/.codex/sessions", env: CODEX_HOME, pattern: "YYYY/MM/DD/rollout-<ts>-<thread-id>.jsonl", format: jsonl }
       can: [list]
     acp: { command: [codex-acp], install: "npm install -g @agentclientprotocol/codex-acp" }
+    processes: { bins: [codex], scripts: ["@openai/codex"], skip: [login, logout, mcp, --version, -V, --help, -h] }
     verified: "openai/codex source (Apache-2.0), read 2026-10-08 for iris-daemon lib/codex-sessions.js (#188539)"
 
+  # IRIS and OpenCode share ONE collector (the `opencode` bridge route, which is also the transport
+  # for history, messages and answers), because IRIS is built on opencode and speaks its protocol.
+  # They are still two tools: every row that route returns is labelled per session by
+  # lib/agent-tools.js toolOfOpencodeRow — the build that wrote the session (IRIS builds are
+  # versioned "<opencode>-iris.<n>", e.g. 1.18.23-iris.3.2037), else where its store lives
+  # (~/.iris → IRIS). Until #195015 every one of them was reported as opencode (#195015).
   - id: opencode
-    name: opencode
+    name: OpenCode
     vendor: SST
     aliases: [opencode, open-code, opencode-ai]
-    mark: iris
+    mark: opencode
     status: supported
     sessions:
       collector: opencode
       store: { base: "~/.local/share/opencode", env: XDG_DATA_HOME, pattern: "opencode.db (SQLite); storage/session/** (legacy JSON)", format: sqlite }
       can: [list, history, live, message, answer]
     acp: { command: [opencode, acp], install: "npm install -g opencode-ai" }
-    verified: "iris-daemon lib/server-sessions.js + lib/desktop-sessions.js (#189446, #190648)"
+    processes:
+      bins: [opencode, opencode-cli]
+      scripts: [opencode-ai]
+      engine: [serve, web]
+      skip: [auth, models, upgrade, uninstall, stats, export, import, github, mcp, debug, --version, -v, --help, -h]
+    verified: "iris-daemon lib/server-sessions.js + lib/desktop-sessions.js (#189446, #190648); session.version column from iris-opencode packages/core database schema (#195015)"
 
   - id: iris
     name: IRIS
@@ -70,13 +99,23 @@ agents:
     mark: iris
     status: supported
     # IRIS Desktop and the iris CLI are opencode underneath and keep the same store, per account
-    # under ~/.iris/accounts/<id>. Their sessions are collected by the opencode collector.
+    # under ~/.iris/accounts/<id>. Their sessions come through the opencode collector and are told
+    # apart from OpenCode's per row (see the note above the opencode block).
     sessions:
       collector: opencode
       store: { base: "~/.iris/accounts", pattern: "<account>/opencode/opencode*.db", format: sqlite }
       can: [list, history, live, message, answer]
     acp: { command: [iris, acp], install: "curl -fsSL https://heyiris.io/install | bash" }
-    verified: "iris-daemon lib/desktop-sessions.js (#190648)"
+    processes:
+      bins: [iris, iris-cli]
+      # Desktop's engine is the `iris-cli` sidecar inside the app bundle (packages/desktop tauri
+      # externalBin); release and dev builds are "IRIS.app" and "IRIS Dev.app", "\IRIS\" on Windows.
+      bundles: ["/IRIS.app/", "/IRIS Dev.app/", "\\IRIS\\", "\\IRIS Dev\\"]
+      engine: [serve, web]
+      # The iris CLI has 1,300+ commands; only these start or attach to an agent session.
+      session: [run, attach, tui, acp]
+      skip: [--version, -v, --help, -h]
+    verified: "iris-daemon lib/desktop-sessions.js (#190648); sidecar name and -iris version suffix from iris-opencode packages/desktop + packages/opencode/package.json (#195015)"
 
   - id: grok
     name: Grok Build
@@ -89,6 +128,7 @@ agents:
       store: { base: "~/.grok/sessions", env: GROK_HOME, pattern: "<encoded-cwd>/<session-id>/summary.json + updates.jsonl", format: jsonl }
       can: [list]
     acp: { command: [grok, agent, stdio], install: "curl -fsSL https://x.ai/cli/install.sh | bash" }
+    processes: { bins: [grok], skip: [login, logout, update, --version, -V, --help, -h] }
     verified: "xai-org/grok-build source (session/persistence.rs, xai-grok-config paths.rs), read 2026-12-01 for lib/grok-sessions.js; not yet checked against a live install"
 
   - id: gemini_cli
@@ -102,6 +142,7 @@ agents:
       store: { base: "~/.gemini", pattern: "unverified", format: unknown }
       can: []
     acp: { command: [gemini, --experimental-acp], install: "npm install -g @google/gemini-cli" }
+    processes: { bins: [gemini], scripts: ["@google/gemini-cli"], skip: [mcp, extensions, --version, -v, --help, -h] }
     verified: false  # ACP command is from iris-opencode src/acp/client.ts; the on-disk store is not checked
 
   - id: amp
@@ -112,6 +153,7 @@ agents:
     status: planned
     sessions: { collector: null, store: null, can: [] }
     acp: null
+    processes: { bins: [amp], scripts: ["@sourcegraph/amp"], skip: [login, logout, update, --version, --help, -h] }
     verified: false  # seen in Hive as a provider on 2026-11-09; where its threads live is not checked
 
   - id: ollama
@@ -136,6 +178,8 @@ agents:
     status: planned
     sessions: { collector: null, store: null, can: [] }
     acp: null
+    # The agent CLI only — the Cursor editor itself is not a session.
+    processes: { bins: [cursor-agent], skip: [login, logout, update, status, --version, --help, -h] }
     verified: false
 
   - id: aider
@@ -146,6 +190,7 @@ agents:
     status: planned
     sessions: { collector: null, store: null, can: [] }
     acp: null
+    processes: { bins: [aider], skip: [--version, --help, -h] }
     verified: false
 
   - id: goose
@@ -156,6 +201,8 @@ agents:
     status: planned
     sessions: { collector: null, store: null, can: [] }
     acp: null
+    # `goose session` / `goose run` only: `goose` is also a database-migration tool's name.
+    processes: { bins: [goose], session: [session, run] }
     verified: false
 
   - id: qwen_code
@@ -166,6 +213,7 @@ agents:
     status: planned
     sessions: { collector: null, store: null, can: [] }
     acp: null
+    processes: { bins: [qwen], scripts: ["@qwen-code/qwen-code"], skip: [mcp, --version, -v, --help, -h] }
     verified: false
 
   - id: copilot_cli
@@ -176,6 +224,7 @@ agents:
     status: planned
     sessions: { collector: null, store: null, can: [] }
     acp: null
+    processes: { bins: [copilot], scripts: ["@github/copilot"], skip: [--version, -v, --help, -h] }
     verified: false
 
   - id: cline

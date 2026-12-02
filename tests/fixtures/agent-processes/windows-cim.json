@@ -1,0 +1,11 @@
+[
+  {"ProcessId":4,"ParentProcessId":0,"ExecutablePath":null,"CommandLine":null,"CreationDate":"/Date(1764662400000)/"},
+  {"ProcessId":1200,"ParentProcessId":900,"ExecutablePath":"C:\\Program Files\\IRIS\\IRIS.exe","CommandLine":"\"C:\\Program Files\\IRIS\\IRIS.exe\"","CreationDate":"/Date(1764666000000)/"},
+  {"ProcessId":1201,"ParentProcessId":1200,"ExecutablePath":"C:\\Program Files\\IRIS\\iris-cli.exe","CommandLine":"\"C:\\Program Files\\IRIS\\iris-cli.exe\" serve --port=49300","CreationDate":"/Date(1764666002000)/"},
+  {"ProcessId":1300,"ParentProcessId":1100,"ExecutablePath":"C:\\Users\\me\\AppData\\Roaming\\npm\\node_modules\\opencode-ai\\node_modules\\opencode-windows-x64\\bin\\opencode.exe","CommandLine":"opencode.exe","CreationDate":"2026-12-02T10:00:00.0000000-06:00"},
+  {"ProcessId":1400,"ParentProcessId":1100,"ExecutablePath":"C:\\Program Files\\nodejs\\node.exe","CommandLine":"\"C:\\Program Files\\nodejs\\node.exe\" \"C:\\Users\\me\\AppData\\Roaming\\npm\\node_modules\\@anthropic-ai\\claude-code\\cli.js\" --sdk-url wss://example.invalid/v1/sessions/ws/session_01AbCdEf","CreationDate":"/Date(1764669600000)/"},
+  {"ProcessId":1100,"ParentProcessId":900,"ExecutablePath":"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe","CommandLine":"powershell.exe","CreationDate":"/Date(1764662500000)/"},
+  {"ProcessId":1500,"ParentProcessId":1100,"ExecutablePath":"C:\\Users\\me\\.grok\\bin\\grok.exe","CommandLine":"grok --version","CreationDate":"/Date(1764669700000)/"},
+  {"ProcessId":1600,"ParentProcessId":1100,"ExecutablePath":"C:\\Users\\me\\.grok\\bin\\grok.exe","CommandLine":"grok","CreationDate":"/Date(1764669800000)/"},
+  {"ProcessId":1700,"ParentProcessId":1100,"ExecutablePath":"C:\\Users\\me\\.iris\\bin\\iris.exe","CommandLine":"iris.exe acp","CreationDate":"/Date(1764669900000)/"}
+]

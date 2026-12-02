@@ -601,6 +601,7 @@ class Daemon {
         sessions: this._sessionsReportable === true ? this._getLocalSessions() : [],
         truncated: this._cachedSessionsTruncated,
         unreachable: this._cachedSessionsUnreachable,
+        reason: this._sessionsUnreportedReason || (this._sessionsReportable === true ? null : 'the first session refresh has not finished yet'),
       }),
       session_capabilities: this._getSessionCapabilities(),
       // Which LOCAL DATA SOURCES this machine can actually serve right now, with a
@@ -3144,16 +3145,20 @@ LIMIT ${limit}
    * does not need it — see iris-daemon 49130dd.
    */
   async _refreshSessionCache () {
+    // Why a provider could not be asked, per provider — so a refresh that reaches nothing says why
+    // on the heartbeat instead of only in a log nobody reads (#195015).
+    const failures = []
+    const target = require('./session-status').bridgeTarget()
     try {
-      const a2aPort = parseInt(process.env.A2A_PORT || '3200', 10)
       const http = require('http')
       let token = null
       try { token = require('../lib/bridge-auth').getToken() } catch { token = null }
 
       const getJson = (path) => new Promise((resolve) => {
+        const fail = (why) => { failures.push({ path, why }); resolve(null) }
         const req = http.get({
-          host: 'localhost',
-          port: a2aPort,
+          host: target.host,
+          port: target.port,
           path,
           headers: token ? { 'X-Bridge-Key': token, Accept: 'application/json' } : { Accept: 'application/json' }
         }, (res) => {
@@ -3165,14 +3170,14 @@ LIMIT ${limit}
             // broken.
             if (res.statusCode !== 200) {
               console.log(`[sessions] ${path} -> HTTP ${res.statusCode}`)
-              resolve(null)
+              fail(`HTTP ${res.statusCode}`)
               return
             }
-            try { resolve(JSON.parse(body)) } catch { resolve(null) }
+            try { resolve(JSON.parse(body)) } catch { fail('not JSON') }
           })
         })
-        req.on('error', () => resolve(null))
-        req.setTimeout(5000, () => { req.destroy(); resolve(null) })
+        req.on('error', (e) => fail(e && e.code ? e.code : 'connection error'))
+        req.setTimeout(5000, () => { req.destroy(); fail('timed out after 5 s') })
       })
 
       // Which session sources to ask comes from registry/coding-agents.yaml (#194315), not from a
@@ -3187,6 +3192,11 @@ LIMIT ${limit}
       const sessions = []
       const truncated = []
       const unreachable = []
+      // IRIS / OpenCode servers the opencode route identified (#195015), for the open hint.
+      let engines = []
+      // Running agents, read while the routes are asked: which sessions are live, and the agents no
+      // collector lists (#195015). null = the process list could not be read, never "none running".
+      const procsPromise = require('../lib/agent-processes').scanAgentProcesses()
       for (const { slug, name } of providers) {
         // opencode can say which sessions are WORKING (step 4b); claude-code has no such endpoint.
         const live = slug === 'opencode' ? '&live=1' : ''
@@ -3203,6 +3213,7 @@ LIMIT ${limit}
         }
 
         const rows = data.sessions || []
+        if (Array.isArray(data.engines)) engines = engines.concat(data.engines)
 
         // Truncation must be VISIBLE. The old limit of 10 per provider produced exactly 20
         // sessions on every node — measured identically on two different machines with
@@ -3243,8 +3254,40 @@ LIMIT ${limit}
             digest: s.digest || null,
             git_branch: s.git_branch || null,
             model: s.model || null,
-            updated_at: s.updated_at || null
+            updated_at: s.updated_at || null,
+            // Read by annotateSessions below, which puts the tool fields on (#195015).
+            tool: s.tool || null,
+            tool_version: s.tool_version || null,
+            created_at: s.created_at || null,
+            server: s.server || null
           })
+        }
+      }
+
+      // One label per tool on every row — IRIS and OpenCode told apart per session — plus running
+      // state, and the running agents no collector listed (#195015, lib/agent-sessions.js).
+      {
+        const agentSessions = require('../lib/agent-sessions')
+        const procs = await procsPromise
+        const annotated = agentSessions.annotateSessions({
+          rows: sessions.splice(0),
+          procs,
+          claudeLive: agentSessions.readClaudeLive(fs),
+          engines: [...engines, ...agentSessions.identifyEngines({ procs })],
+          agentOf: (p, a) => codingAgents.agentOf(p, a)
+        })
+        for (const r of annotated) {
+          // The fleet's agent fields follow the tool, so IRIS rows are no longer labelled opencode.
+          const a = codingAgents.agentOf(r.tool)
+          if (a.id) { r.agent = a.id; r.agent_name = a.name }
+          if (!r.label) r.label = sessionLabel(r)
+          if (!r.status) Object.assign(r, sessionActivity(r))
+          // Kept small: started_at carries created_at; the server URL rides only inside `open`.
+          delete r.server
+          delete r.process_only
+          delete r.created_at
+          if (r.waiting === undefined) r.waiting = null
+          sessions.push(r)
         }
       }
 
@@ -3268,6 +3311,7 @@ LIMIT ${limit}
       // providers we could not reach are named so the gap is visible rather than implied by
       // an absence.
       this._sessionsReportable = unreachable.length < providers.length
+      this._sessionsUnreportedReason = this._sessionsReportable ? null : require('./session-status').unreportedReason(failures, target)
       if (unreachable.length) {
         console.warn(`[sessions] could not reach: ${unreachable.join(', ')} — their sessions are UNKNOWN, not zero`)
       }
@@ -3282,6 +3326,7 @@ LIMIT ${limit}
       // the heartbeat will omit the field entirely, so the server preserves the old list
       // without re-timestamping it as freshly confirmed.
       this._sessionsReportable = false
+      this._sessionsUnreportedReason = `the session refresh failed: ${(err && err.message) || 'unknown error'}`
       console.warn(`[sessions] refresh failed, not reporting this cycle: ${err && err.message}`)
     }
   }

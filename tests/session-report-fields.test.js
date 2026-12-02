@@ -94,6 +94,15 @@ test('the heartbeat sends the truncation facts, not just the console', () => {
   const SRC = fs.readFileSync(path.join(__dirname, '..', 'daemon', 'index.js'), 'utf8')
   assert.match(
     SRC,
-    /\.\.\.sessionReportFields\(\{\s*reportable: this\._sessionsReportable === true,\s*sessions: this\._sessionsReportable === true \? this\._getLocalSessions\(\) : \[\],\s*truncated: this\._cachedSessionsTruncated,\s*unreachable: this\._cachedSessionsUnreachable,?\s*\}\)/,
+    /\.\.\.sessionReportFields\(\{\s*reportable: this\._sessionsReportable === true,\s*sessions: this\._sessionsReportable === true \? this\._getLocalSessions\(\) : \[\],\s*truncated: this\._cachedSessionsTruncated,\s*unreachable: this\._cachedSessionsUnreachable,\s*reason: this\._sessionsUnreportedReason[^\n]*\s*\}\)/,
   )
+})
+
+// #195015 — a machine that cannot report says why, on its own key; the list's presence rule holds.
+test('not reportable with a reason → sessions_unreported only, never active_sessions', () => {
+  const f = sessionReportFields({ reportable: false, sessions: SESSIONS, reason: 'could not ask the local bridge at 127.0.0.1:3200 for any provider (ECONNREFUSED)' })
+  assert.deepStrictEqual(Object.keys(f), ['sessions_unreported'])
+  assert.match(f.sessions_unreported.reason, /ECONNREFUSED/)
+  assert.strictEqual(sessionReportFields({ reportable: false, reason: 'x'.repeat(1000) }).sessions_unreported.reason.length, 300)
+  assert.strictEqual(sessionReportFields({ reportable: true, sessions: [], reason: 'stale reason' }).sessions_unreported, undefined)
 })

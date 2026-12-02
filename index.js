@@ -60,6 +60,11 @@ app.use((req, res, next) => {
 
 const PORT = process.env.BRIDGE_PORT || 3200
 
+// Windows has no HOME (it has USERPROFILE), and 31 routes here build paths from process.env.HOME:
+// `path.join(undefined, '.claude', …)` throws, the route answers { sessions: [] }, and a Windows
+// machine reported no Claude Code or OpenCode sessions at all (#195015). The user's home, once.
+if (!process.env.HOME) process.env.HOME = require('os').homedir()
+
 // ─── Auth — protect mutating endpoints with auto-generated token ───
 const { bridgeAuth, getToken, TOKEN_PATH } = require('./lib/bridge-auth')
 // Repeat TCC denials collapse to one block per process here rather than per call site —
@@ -3449,7 +3454,10 @@ app.post('/api/sessions/opencode', async (req, res) => {
 // the same machine. Spawning a CLI to talk to a process that is already listening was the whole
 // defect. `POST /session/:id/message` with noReply persists a real user message AND fires
 // message.updated on the bus, in milliseconds, with no model turn and no tokens.
-const IRIS_LISTENER_CMD = "lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | grep -i iris | awk '{print $9}'"
+// Stock OpenCode's servers too (#195015): they were never found unless they sat on :4096, so their
+// sessions were missed or — worse — read only through an IRIS store. Every candidate is still
+// verified by its answer (JSON, matching id), so a wider net cannot deliver to the wrong process.
+const IRIS_LISTENER_CMD = "lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | grep -iE 'iris|opencode' | awk '{print $9}'"
 
 function parseListenerPorts(stdout) {
   return [...new Set(String(stdout || '')
@@ -4307,11 +4315,14 @@ app.get('/api/sessions/claude-code', async (req, res) => {
           let cwd = null
           let gitBranch = null
           let model = null
+          let toolVersion = null
 
           for (const line of headLines) {
             const evt = tryJSON(line)
             if (!evt) continue
             if (evt.sessionId) sessionId = evt.sessionId
+            // Every transcript line carries the Claude Code build that wrote it (#195015).
+            if (typeof evt.version === 'string' && !toolVersion) toolVersion = evt.version
             if (evt.cwd && !cwd) cwd = evt.cwd
             if (evt.gitBranch && !gitBranch) gitBranch = evt.gitBranch
             if (evt.message && evt.message.model && !model) model = evt.message.model
@@ -4355,7 +4366,9 @@ app.get('/api/sessions/claude-code', async (req, res) => {
             touched_at: file.mtime.toISOString(),
             message_count: messageCount,
             waiting,
-            provider: 'claude_code'
+            provider: 'claude_code',
+            tool: 'claude_code',
+            tool_version: toolVersion
           })
         } catch (readErr) {
           // Skip unreadable files
@@ -4440,6 +4453,9 @@ app.get('/api/sessions/opencode', async (req, res) => {
             updated_at: data.time && data.time.updated ? new Date(data.time.updated).toISOString() : null,
             message_count: messageCount,
             provider: 'opencode',
+            // Whose session (#195015): the build that wrote it, else this store's owner — stock OpenCode.
+            tool: require('./lib/agent-sessions').toolOfOpencodeRow({ version: data.version, store: path.dirname(path.dirname(ocDir)) }),
+            tool_version: typeof data.version === 'string' && data.version ? data.version : null,
             summary: data.summary || null,
             parent_id: data.parentID || null
           })
@@ -4465,6 +4481,14 @@ app.get('/api/sessions/opencode', async (req, res) => {
     const refusedField = () => (refused.length ? { servers_refused: refused } : {})
     const fromServers = await listServerSessions({ servers, fetchJson: askServer, limit })
     timer.mark('ask_servers')
+    // Which servers are IRIS and which stock OpenCode (#195015): published IRIS records, else the
+    // server's own version. A server row whose session carried no version takes its server's tool.
+    const { engineVersions } = require('./lib/server-sessions')
+    const { identifyEngines } = require('./lib/agent-sessions')
+    const engines = identifyEngines({ published: require('./lib/engine-auth').publishedEngines(), health: await engineVersions({ servers, fetchJson: askServer }) })
+    const engineTool = new Map(engines.map((e) => [e.url, e.tool]))
+    for (const r of fromServers.rows) if (!r.tool && engineTool.has(r.server)) r.tool = engineTool.get(r.server)
+    timer.mark('identify_engines')
     // Freshest row wins per id, gaps filled from the others.
     const page = mergeSessionRows(mergeSessionRows(sessions, desktop), fromServers.rows, limit)
 
@@ -4488,10 +4512,10 @@ app.get('/api/sessions/opencode', async (req, res) => {
       const pending = await pendingBySession({ servers, directories: recentDirs, fetchJson: askServer })
       timer.mark('pending_questions')
       for (const s of page) { const p = pending.get(s.session_id); if (p) s.waiting = p.waiting }
-      return finish({ sessions: page, activity_checked: { servers: live.servers, directories: live.directories, errors: live.errors }, servers_answered: fromServers.answered, ...refusedField() })
+      return finish({ sessions: page, engines, activity_checked: { servers: live.servers, directories: live.directories, errors: live.errors }, servers_answered: fromServers.answered, ...refusedField() })
     }
 
-    finish({ sessions: page, servers_answered: fromServers.answered, ...refusedField() })
+    finish({ sessions: page, engines, servers_answered: fromServers.answered, ...refusedField() })
   } catch (err) {
     console.log(`[opencode] List sessions failed: ${err.message}`)
     finish({ sessions: [], error: err.message })

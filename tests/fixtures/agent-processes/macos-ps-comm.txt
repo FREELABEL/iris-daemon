@@ -1,0 +1,22 @@
+    1     0 Mon Nov 30 08:00:01 2026     /sbin/launchd
+  501     1 Wed Dec  2 09:00:00 2026     /Applications/IRIS.app/Contents/MacOS/IRIS
+  502   501 Wed Dec  2 09:00:02 2026     /Applications/IRIS.app/Contents/MacOS/iris-cli
+  503   501 Wed Dec  2 09:00:02 2026     /Applications/IRIS.app/Contents/MacOS/iris-mic
+  510     1 Wed Dec  2 09:05:00 2026     /Applications/IRIS Dev.app/Contents/MacOS/IRIS Dev
+  511   510 Wed Dec  2 09:05:01 2026     /Applications/IRIS Dev.app/Contents/MacOS/iris-cli
+  600   599 Wed Dec  2 10:00:00 2026     /opt/homebrew/Cellar/opencode/1.3.4/bin/opencode
+  601   600 Wed Dec  2 10:00:01 2026     /opt/homebrew/Cellar/opencode/1.3.4/bin/opencode
+  610   599 Wed Dec  2 10:10:00 2026     /opt/homebrew/bin/opencode
+  620   599 Wed Dec  2 10:20:00 2026     /Users/me/.iris/bin/iris
+  621   599 Wed Dec  2 10:21:00 2026     /Users/me/.iris/bin/iris
+  622   599 Wed Dec  2 10:22:00 2026     /Users/me/.iris/bin/iris
+  700   599 Wed Dec  2 11:00:00 2026     /Users/me/.local/share/claude/versions/2.1.334/claude
+  701   599 Wed Dec  2 11:01:00 2026     /Users/me/.local/share/claude/versions/2.1.334/claude
+  702   599 Wed Dec  2 11:02:00 2026     node
+  703   702 Wed Dec  2 11:02:01 2026     /Users/me/.local/share/claude/versions/2.1.334/claude
+  710   599 Wed Dec  2 11:10:00 2026     /Users/me/.grok/bin/grok
+  720   599 Wed Dec  2 11:20:00 2026     node
+  730     1 Wed Dec  2 07:00:00 2026     /Applications/Claude.app/Contents/MacOS/Claude
+  740   599 Wed Dec  2 11:30:00 2026     /usr/local/bin/aider
+  750   599 Wed Dec  2 11:40:00 2026     /usr/bin/vim
+  599     1 Wed Dec  2 08:59:00 2026     -zsh
