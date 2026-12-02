@@ -30,6 +30,9 @@ const zone = zones[0]
 // The control host every client dials — fixed, NOT derived from the first zone: putting a new zone
 // first once pointed it at relay.hivemesh.net, which has no certificate, and the relay would not start.
 const relayHost = process.env.HIVE_RELAY_HOST || 'relay.t.heyiris.io'
+// Extra control hosts this relay also answers as (#194957), e.g. the old name while daemons move.
+// The certificate must cover them too (the Fly entrypoint issues one with every name).
+const relayHosts = (process.env.HIVE_RELAY_EXTRA_HOSTS || '').split(',').map((h) => h.trim().toLowerCase()).filter(Boolean)
 const port = Number(process.env.HIVE_RELAY_PORT || 443)
 const certFile = process.env.HIVE_RELAY_CERT || path.join(HOME, '.iris/relay/acme/certificates', `${relayHost}.crt`)
 const keyFile = process.env.HIVE_RELAY_KEY || path.join(HOME, '.iris/relay/acme/certificates', `${relayHost}.key`)
@@ -68,7 +71,7 @@ if (process.argv[2] === 'token') {
 const log = (k, why) => console.log(`${new Date().toISOString()} ${k} ${why}`)
 // One options object, kept: the relay reads opts.cert / opts.key for each NEW control connection,
 // so swapping them on SIGHUP picks up a renewed certificate without dropping live tunnels.
-const opts = { zone, zones, relayHost, cert: fs.readFileSync(certFile), key: fs.readFileSync(keyFile), secret: secret(), log, isDenied: (n) => denied.has(n) }
+const opts = { zone, zones, relayHost, relayHosts, cert: fs.readFileSync(certFile), key: fs.readFileSync(keyFile), secret: secret(), log, isDenied: (n) => denied.has(n) }
 const relay = createRelay(opts)
 process.on('SIGHUP', () => {
   try {
@@ -77,7 +80,7 @@ process.on('SIGHUP', () => {
   } catch (e) { log('cert', `reload FAILED, keeping the old one: ${e.message}`) }
 })
 setInterval(() => { if (loadDeny()) log('deny', `list now ${denied.size} name(s); cut ${relay.enforceDenyList()} live`) }, 10000).unref()
-relay.server.listen(port, '0.0.0.0', () => console.log(`${new Date().toISOString()} hive relay on :${port} · zones ${zones.join(', ')} · control ${relayHost}`))
+relay.server.listen(port, '0.0.0.0', () => console.log(`${new Date().toISOString()} hive relay on :${port} · zones ${zones.join(', ')} · control ${[relayHost, ...relayHosts].join(', ')}`))
 relay.server.on('error', (e) => { console.error(`relay listen failed: ${e.message}`); process.exit(1) })
 setInterval(() => console.log(`${new Date().toISOString()} stats ${JSON.stringify(relay.stats())}`), 300000).unref()
 process.on('SIGTERM', () => relay.close().then(() => process.exit(0)))

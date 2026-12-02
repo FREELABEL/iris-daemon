@@ -96,6 +96,10 @@ class TunnelKeepAlive {
     try {
       const s = this.readSettings(this.home)
       const name = s.tunnel && s.tunnel.name
+      // A runner started before the daemon updated it keeps the OLD code running until something
+      // stops it (#194957: a tunnel must pick up the relay list). Stop it once; the restart below
+      // brings up the new runner. Only when the file is newer than the pid record, so never a loop.
+      if (name && s.enabled === true) this.replaceStale(name, s)
       const alive = !!(name && runningPid(this.home, name))
       const d = decideTunnelRestart({ settings: s, alive, now: this.now(), state: this.state })
       this.state = d.state
@@ -114,6 +118,27 @@ class TunnelKeepAlive {
       this.log(`tunnel keep-alive failed: ${err.message}`)
       return null
     }
+  }
+
+  /** Stop a live runner whose code on disk changed after it started. Returns true when it did. */
+  replaceStale (name, s) {
+    const pid = runningPid(this.home, name)
+    if (!pid) return false
+    const runner = [s.tunnel.runner, path.join(this.home, '.iris', 'bridge', 'relay', 'tunnel.js')].find((r) => r && fs.existsSync(r))
+    if (!runner) return false
+    let startedAt, changedAt
+    try {
+      startedAt = fs.statSync(path.join(tunnelDir(this.home, name), 'tunnel.pid')).mtimeMs
+      const relayDir = path.dirname(runner)
+      changedAt = Math.max(...['tunnel.js', 'client.js'].map((f) => { try { return fs.statSync(path.join(relayDir, f)).mtimeMs } catch { return 0 } }))
+    } catch { return false }
+    if (!(changedAt > startedAt)) return false
+    try { process.kill(pid, 'SIGTERM') } catch { return false }
+    // The state is reset so the replacement starts on this tick, not after a backoff.
+    this.state = { failures: 0, lastRestartAt: 0 }
+    this.log(`tunnel ${name}: its runner was updated after it started — restarting it on the new code`)
+    try { fs.unlinkSync(path.join(tunnelDir(this.home, name), 'tunnel.pid')) } catch {}
+    return true
   }
 
   start ({ name, node, runner, port, zones }) {

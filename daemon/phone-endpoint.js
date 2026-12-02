@@ -61,6 +61,26 @@ const OFF = { error: 'remote_access_off', message: 'Remote access to this comput
 
 const settingsFile = (home = os.homedir()) => path.join(home, '.iris', 'phone.json')
 
+/** How old a tunnel status can be and still count; the runner rewrites it on every change. */
+const STATUS_MAX_AGE_MS = 7 * 24 * 3600e3
+
+/**
+ * The relay addresses this machine's phone tunnel is live on, primary first (#194957), from the
+ * runner's ~/.iris/tunnels/<name>/status.json. Empty when there is no status (an older runner):
+ * the caller then falls back to the address recorded in phone.json, exactly as before.
+ */
+function liveUrls (home, s) {
+  const name = s && s.tunnel && s.tunnel.name
+  if (!name || !/^[a-z0-9-]{1,63}$/.test(name)) return []
+  // A runner that died leaves its last status behind, saying "up": no live runner, no live relay.
+  if (!require('./tunnel-keepalive').runningPid(home, name)) return []
+  try {
+    const st = JSON.parse(fs.readFileSync(path.join(home, '.iris', 'tunnels', name, 'status.json'), 'utf8'))
+    if (!Array.isArray(st.relays) || Date.now() - Date.parse(st.updated_at) > STATUS_MAX_AGE_MS) return []
+    return st.relays.filter((r) => r && r.up === true && typeof r.url === 'string' && /^https:\/\/[a-z0-9.-]+$/.test(r.url)).map((r) => r.url)
+  } catch { return [] }
+}
+
 /** The owner's switch. Missing or unreadable = off. `tunnel` and `node` pass through for the keep-alive. */
 function readSettings (home) {
   try {
@@ -373,9 +393,14 @@ class PhoneEndpoint {
   report () {
     const s = readSettings(this.home)
     const on = s.enabled && !!this.server && remoteAccessAllowed(remoteAccessFile(this.home))
+    const urls = on ? liveUrls(this.home, s) : []
     return {
       enabled: on,
-      url: on ? s.url : null,
+      // The address the platform hands the phone. With a tunnel on two relays (#194957) it is the
+      // first one LIVE right now, so a dead relay is skipped without anyone changing anything.
+      url: on ? (urls[0] || s.url) : null,
+      // Every relay address this tunnel is live on, primary first (a newer platform picks from these).
+      urls,
       engine: liveDesktopEngine(this.home) ? 'running' : 'stopped',
       // This daemon verifies hp2 passes (#194804). The platform mints hp2 only for a machine that
       // says so, so a phone reaching an older daemon still gets an hp1 it can use.
@@ -385,4 +410,4 @@ class PhoneEndpoint {
   }
 }
 
-module.exports = { PhoneEndpoint, createHandlers, verifyToken, signToken, signToken2, decodeViewer, forwardHeaders, extractToken, readSettings, settingsFile, MAX_TTL_S, APP_ORIGINS, HEALTH }
+module.exports = { PhoneEndpoint, liveUrls, createHandlers, verifyToken, signToken, signToken2, decodeViewer, forwardHeaders, extractToken, readSettings, settingsFile, MAX_TTL_S, APP_ORIGINS, HEALTH }

@@ -6,7 +6,7 @@ const http = require('http')
 const fs = require('fs')
 const os = require('os')
 const path = require('path')
-const { PhoneEndpoint, signToken, signToken2, verifyToken, decodeViewer, extractToken, readSettings, MAX_TTL_S } = require('../daemon/phone-endpoint')
+const { PhoneEndpoint, liveUrls, signToken, signToken2, verifyToken, decodeViewer, extractToken, readSettings, MAX_TTL_S } = require('../daemon/phone-endpoint')
 const { TunnelKeepAlive } = require('../daemon/tunnel-keepalive')
 
 // #194511 ADR-03 — the IRIS iPhone app reaches IRIS Desktop through a relay tunnel and this endpoint.
@@ -418,11 +418,11 @@ test('switch and heartbeat report: off by default, explicit when off, engine run
   const off = new PhoneEndpoint({ getKey: () => KEY, getNodeId: () => NODE, home: none, now: () => NOW, log: () => {} })
   off.tick()
   assert.strictEqual(off.server, null, 'nothing listens while off')
-  assert.deepStrictEqual(off.report(), { enabled: false, url: null, engine: 'stopped', hp2: true, updated_at: new Date(NOW).toISOString() })
+  assert.deepStrictEqual(off.report(), { enabled: false, url: null, urls: [], engine: 'stopped', hp2: true, updated_at: new Date(NOW).toISOString() })
 
   const { ep, home } = await setup(t)
   const r = ep.report()
-  assert.deepStrictEqual({ ...r, updated_at: undefined }, { enabled: true, url: 'https://box-phone.t.heyiris.io', engine: 'running', hp2: true, updated_at: undefined })
+  assert.deepStrictEqual({ ...r, updated_at: undefined }, { enabled: true, url: 'https://box-phone.t.heyiris.io', urls: [], engine: 'running', hp2: true, updated_at: undefined })
   assert.ok(!Number.isNaN(Date.parse(r.updated_at)))
   fs.writeFileSync(path.join(home, '.iris', 'remote-access.json'), JSON.stringify({ allow: false }))
   assert.strictEqual(ep.report().enabled, false, 'remote access off: the platform must not hand out tokens for it')
@@ -443,4 +443,42 @@ test('the tunnel keep-alive restarts the phone tunnel from phone.json, not infer
   assert.strictEqual(ka.tick().action, 'restart')
   assert.deepStrictEqual(spawned, [[__filename, '--name', 'box-phone', '--port', '3291']])
   assert.strictEqual(fs.readFileSync(path.join(home, '.iris', 'tunnels', 'box-phone', 'tunnel.pid'), 'utf8'), '999999')
+})
+
+// #194957 — a tunnel on two relays: the heartbeat names the first LIVE one, so a dead relay is skipped.
+test('liveUrls: the relays the runner says are up, primary first — none without a live runner', () => {
+  const home = makeHome({ phone: { enabled: true, port: 3291, tunnel: { name: 'box-phone' } } })
+  const dir = path.join(home, '.iris', 'tunnels', 'box-phone')
+  fs.mkdirSync(dir, { recursive: true })
+  const status = (relays, at = new Date().toISOString()) => fs.writeFileSync(path.join(dir, 'status.json'), JSON.stringify({ name: 'box-phone', relays, updated_at: at }))
+  const s = readSettings(home)
+  const both = [{ id: 'home', url: 'https://box-phone.hivemesh.net', up: true }, { id: 'cloud', url: 'https://box-phone.irishive.net', up: true }]
+
+  status(both)
+  assert.deepStrictEqual(liveUrls(home, s), [], 'no runner pid: a status left behind by a dead runner is not trusted')
+
+  fs.writeFileSync(path.join(dir, 'tunnel.pid'), String(process.pid))
+  assert.deepStrictEqual(liveUrls(home, s), ['https://box-phone.hivemesh.net', 'https://box-phone.irishive.net'])
+  status([{ ...both[0], up: false }, both[1]])
+  assert.deepStrictEqual(liveUrls(home, s), ['https://box-phone.irishive.net'], 'home down: cloud only')
+  status([both[0], { ...both[1], url: 'https://evil.example/x' }])
+  assert.deepStrictEqual(liveUrls(home, s), ['https://box-phone.hivemesh.net'], 'a URL with a path is not a relay address')
+  status(both, '2020-01-01T00:00:00Z')
+  assert.deepStrictEqual(liveUrls(home, s), [], 'a week-old status is not current')
+  assert.deepStrictEqual(liveUrls(home, { ...s, tunnel: { name: '../x' } }), [], 'a name that is not a label reads nothing')
+})
+
+test('the heartbeat url follows the live relay; with no status it is the recorded one, as before', async (t) => {
+  const { ep, home } = await setup(t)
+  assert.strictEqual(ep.report().url, 'https://box-phone.t.heyiris.io')
+  const settings = JSON.parse(fs.readFileSync(path.join(home, '.iris', 'phone.json'), 'utf8'))
+  fs.writeFileSync(path.join(home, '.iris', 'phone.json'), JSON.stringify({ ...settings, tunnel: { name: 'box-phone' } }))
+  const s = readSettings(home)
+  const dir = path.join(home, '.iris', 'tunnels', s.tunnel.name)
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(path.join(dir, 'tunnel.pid'), String(process.pid))
+  fs.writeFileSync(path.join(dir, 'status.json'), JSON.stringify({ relays: [{ id: 'home', url: `https://${s.tunnel.name}.hivemesh.net`, up: false }, { id: 'cloud', url: `https://${s.tunnel.name}.irishive.net`, up: true }], updated_at: new Date().toISOString() }))
+  const r = ep.report()
+  assert.strictEqual(r.url, `https://${s.tunnel.name}.irishive.net`)
+  assert.deepStrictEqual(r.urls, [`https://${s.tunnel.name}.irishive.net`])
 })

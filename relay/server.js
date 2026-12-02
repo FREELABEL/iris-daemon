@@ -96,6 +96,10 @@ function createRelay (opts) {
     .map((z) => String(z).toLowerCase()).filter(Boolean).sort((a, b) => b.length - a.length)
   const primary = String((Array.isArray(opts.zones) && opts.zones.length ? opts.zones[0] : opts.zone)).toLowerCase()
   const relayHost = String(opts.relayHost).toLowerCase()
+  // Every name this relay answers as a CONTROL host (#194957). One relay can stand in for another
+  // during a move: the cloud relay answers relay.t.heyiris.io for daemons that predate the relay
+  // list as well as its own relay.irishive.net. One certificate covers them all.
+  const relayHosts = new Set([relayHost, ...(Array.isArray(opts.relayHosts) ? opts.relayHosts : [])].map((h) => String(h).toLowerCase()).filter(Boolean))
   const helloTimeoutMs = opts.helloTimeoutMs ?? 5000
   // 30 s: under load the node, not the relay, is slow — measured 230/500 refused at 10 s on a
   // starved machine. A visitor would rather wait than fail; browsers wait about this long anyway.
@@ -231,7 +235,7 @@ function createRelay (opts) {
       sock.removeListener('data', onData)
       sock.pause()
       if (r.status !== 'ok') return refuse(sock, r.status)
-      if (r.sni === relayHost) return onRelayHost(sock, buf)
+      if (relayHosts.has(r.sni)) return onRelayHost(sock, buf)
       for (const z of zones) {
         if (!r.sni.endsWith('.' + z)) continue
         const name = r.sni.slice(0, -(z.length + 1))

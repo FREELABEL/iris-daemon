@@ -18,7 +18,8 @@
  *     the network, or a carrier that moved us behind NAT — then port-forwarding cannot work anyway).
  *   - Only the named records are touched, and only their content.
  *
- * Env: HIVE_DDNS_ZONES="heyiris.io,hivemesh.net,irishive.net"  HIVE_DDNS_RECORDS="*.t.heyiris.io,*.hivemesh.net,*.irishive.net"
+ * Env: HIVE_DDNS_ZONES="heyiris.io,hivemesh.net"  HIVE_DDNS_RECORDS="*.t.heyiris.io,*.hivemesh.net"
+ *      (never *.irishive.net — that is the cloud relay's, #194957)
  *      CLOUDFLARE_DNS_TOKEN_FILE=~/.iris/secrets/cloudflare-dns.token (0600, DNS edit on the zone)
  */
 
@@ -105,8 +106,10 @@ if (require.main === module) {
   const token = fs.readFileSync(tokenFile, 'utf8').trim()
   reconcile({
     token,
-    zone: (process.env.HIVE_DDNS_ZONES || process.env.HIVE_DDNS_ZONE || 'heyiris.io,hivemesh.net,irishive.net').split(',').map((z) => z.trim()).filter(Boolean),
-    records: (process.env.HIVE_DDNS_RECORDS || '*.t.heyiris.io,*.hivemesh.net,*.irishive.net').split(',').map((s) => s.trim()).filter(Boolean),
+    // irishive.net is the CLOUD relay's domain (#194957): the home line must never point it home,
+    // or the fallback disappears exactly when the home relay is the one that failed.
+    zone: (process.env.HIVE_DDNS_ZONES || process.env.HIVE_DDNS_ZONE || 'heyiris.io,hivemesh.net').split(',').map((z) => z.trim()).filter(Boolean),
+    records: (process.env.HIVE_DDNS_RECORDS || '*.t.heyiris.io,*.hivemesh.net').split(',').map((s) => s.trim()).filter(Boolean),
     check: process.argv.includes('--check')
   }).then((r) => process.exit(r.error ? 1 : 0), (e) => { console.error(`ddns: ${e.message}`); process.exit(1) })
 }
