@@ -1445,10 +1445,12 @@ class TaskExecutor {
 
         // Hive inbox: persist to ~/.iris/hive/inbox/
         let inboxEntry = null
+        let inboxError = null
         if (msgConfig.hive_inbox) {
           try {
             inboxEntry = await this._saveToHiveInbox(task)
           } catch (err) {
+            inboxError = err.message
             console.error(`[hive-inbox] Save failed: ${err.message}`)
           }
         }
@@ -1480,9 +1482,14 @@ class TaskExecutor {
         } catch { /* non-macOS or notification failed */ }
         clearInterval(progressInterval)
       outputStream.stop().catch(() => {})
+        // #194930 — the server tells the SENDER `delivered` on this word, so it is only given when
+        // the message is really in the inbox. A message that could not be saved reports failed
+        // with the reason, instead of "delivered" for something nobody can read.
+        const outcome = msgConfig.hive_inbox
+          ? require('../lib/hive-inbox-delivery').inboxResult({ entry: inboxEntry, error: inboxError, senderName })
+          : { status: 'completed', output: `Message delivered from ${senderName}` }
         await this.cloud.submitResult(taskId, {
-          status: 'completed',
-          output: `Message delivered from ${senderName}`,
+          ...outcome,
           duration_ms: Date.now() - startTime,
         })
         this.notifyDiscord(task, 'completed', Date.now() - startTime, [`Message from ${senderName}: ${msgText}`]).catch(() => {})
@@ -5471,6 +5478,16 @@ exit 1
     fs.mkdirSync(inboxDir, { recursive: true })
     const manifestPath = path.join(inboxDir, '.manifest.jsonl')
 
+    // #194930 — the server keeps a message until this daemon confirms it and offers it again if
+    // the confirmation was lost, so the same task can arrive twice. One row per task.
+    if (task.id && inboxType !== 'job' && fs.existsSync(manifestPath)) {
+      const existing = require('../lib/hive-inbox-delivery').findInManifest(fs.readFileSync(manifestPath, 'utf-8'), task.id)
+      if (existing) {
+        console.log(`[hive-inbox] ${task.id} is already in the inbox — redelivery, not saved twice`)
+        return { ...existing, duplicate: true }
+      }
+    }
+
     const now = new Date()
     const timestamp = now.toISOString().replace(/[T:]/g, '-').replace(/\.\d+Z$/, '')
     const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
@@ -5584,6 +5601,9 @@ exit 1
       file: savedFile,
       type: inboxType,
       from_node: senderName,
+      // The sending ACCOUNT, as the server recorded it (#194930): messages from your own machines,
+      // a shared machine and a peer land in this one inbox, and this says which it was.
+      from_user: config.sender_account || null,
       received_at: now.toISOString(),
       size_bytes: sizeBytes,
       read: false,
