@@ -1,0 +1,30 @@
+# The Hive relay on Fly.io. Raw TCP on 443, passed through untouched: the relay routes each connection
+# by its TLS SNI to the machine's tunnel, and each machine holds its own certificate (relay stays blind).
+# So: no Fly TLS/HTTP handlers on the port, and a DEDICATED IPv4 (shared IPs can't carry raw 443).
+app = "iris-hive-relay"
+primary_region = "dfw"
+
+# Build from the repo root:  fly deploy . --config relay/fly/fly.toml --dockerfile relay/fly/Dockerfile
+
+[[mounts]]
+  source = "relay_data"
+  destination = "/data"
+
+[[services]]
+  protocol = "tcp"
+  internal_port = 443
+  auto_stop_machines = "off"
+  auto_start_machines = false
+  min_machines_running = 1
+
+  [[services.ports]]
+    port = 443
+
+  [[services.tcp_checks]]
+    interval = "15s"
+    timeout = "3s"
+    grace_period = "30s"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"
