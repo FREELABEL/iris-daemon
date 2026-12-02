@@ -102,7 +102,9 @@ try { require('./lib/version-manifest').running() } catch { /* reports unknown *
 // instead of the notification dead-ending in Script Editor (#133850).
 // All routes are protected by bridgeAuth (X-Bridge-Key) via the global
 // middleware above; CORS + PNA headers allow the cloud origin to reach them.
-const HIVE_INBOX_DIR = path.join(process.env.HOME, '.iris', 'hive', 'inbox')
+// #195014 — outside the install folder (an update swaps ~/.iris/bridge, a reinstall deletes it).
+const hiveInboxStore = require('./lib/hive-inbox-store')
+const HIVE_INBOX_DIR = hiveInboxStore.inboxDir(process.env.HOME)
 const HIVE_INBOX_MANIFEST = path.join(HIVE_INBOX_DIR, '.manifest.jsonl')
 
 function readHiveInboxManifest () {
@@ -143,13 +145,17 @@ app.get('/hive/ui', (req, res) => {
 
 app.get('/hive/inbox', (req, res) => {
   try {
-    let items = readHiveInboxManifest().reverse() // newest first
+    // Archived (cleared) items are hidden unless asked for: ?archived=1 (only them) or ?archived=all.
+    const wantArchived = req.query.archived === 'all' ? 'all' : (req.query.archived === '1' || req.query.archived === 'true')
+    const all = readHiveInboxManifest()
+    const visible = all.filter((i) => wantArchived === 'all' ? true : wantArchived ? !!i.archived_at : !i.archived_at)
+    let items = visible.slice().reverse() // newest first
     if (req.query.unread === '1' || req.query.unread === 'true') {
       items = items.filter((i) => !i.read)
     }
     const limit = parseInt(req.query.limit || '100', 10)
-    const unreadCount = readHiveInboxManifest().filter((i) => !i.read).length
-    res.json({ items: items.slice(0, limit), count: items.length, unread: unreadCount, node: process.env.HIVE_NODE_NAME || null })
+    const unreadCount = all.filter((i) => !i.read && !i.archived_at).length
+    res.json({ items: items.slice(0, limit), count: items.length, unread: unreadCount, archived: all.filter((i) => i.archived_at).length, node: process.env.HIVE_NODE_NAME || null })
   } catch (err) {
     res.status(500).json({ error: err.message })
   }
@@ -190,6 +196,56 @@ app.post('/hive/inbox/:id/read', (req, res) => {
     res.status(500).json({ error: err.message })
   }
 })
+
+// Clear = ARCHIVE (#195014): here and on the server, restorable for 30 days. Nothing is deleted.
+// Body: {ids?: [...], all?: true}. Without ids it clears everything.
+app.post('/hive/inbox/clear', async (req, res) => {
+  try {
+    const which = req.body && Array.isArray(req.body.ids) && req.body.ids.length ? { ids: req.body.ids } : { all: true }
+    const hit = hiveInboxStore.archive(HIVE_INBOX_DIR, which)
+    const server = await hiveInboxServer('archive', hit, which.all)
+    res.json({ ok: true, archived: hit.length, server, restorable_days: hiveInboxStore.RESTORE_WINDOW_DAYS })
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// Undo a clear: everything archived in the last 30 days (or the given ids).
+app.post('/hive/inbox/restore', async (req, res) => {
+  try {
+    const which = req.body && Array.isArray(req.body.ids) && req.body.ids.length ? { ids: req.body.ids } : { all: true }
+    const hit = hiveInboxStore.restore(HIVE_INBOX_DIR, which)
+    const server = await hiveInboxServer('unarchive', hit, which.all)
+    res.json({ ok: true, restored: hit.length, server })
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// Re-pull the server's history for this machine now (the daemon also does it at start).
+app.post('/hive/inbox/sync', async (req, res) => {
+  try {
+    const cloud = embeddedDaemon && embeddedDaemon.cloud
+    if (!cloud) return res.status(503).json({ error: 'The daemon is not connected to the server' })
+    res.json(await hiveInboxStore.syncFromServer(cloud, HIVE_INBOX_DIR))
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+/** Mirror a local clear/restore on the server, through the embedded daemon's node key. */
+async function hiveInboxServer (action, rows, all) {
+  const cloud = embeddedDaemon && embeddedDaemon.cloud
+  if (!cloud) return { ok: false, reason: 'not connected — sent on the next daemon start' }
+  try {
+    const taskIds = rows.map((r) => r.task_id).filter(Boolean)
+    if (!all && !taskIds.length) return { ok: true, changed: 0 }
+    const r = await cloud.post(`/api/v6/node-agent/inbox/${action}`, all ? { all: true } : { task_ids: taskIds })
+    return { ok: true, changed: r && (r.archived ?? r.unarchived) }
+  } catch (e) {
+    return { ok: false, reason: e.message }
+  }
+}
 
 // ─── Messaging Bot State ────────────────────────────────────────
 

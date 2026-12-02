@@ -396,6 +396,13 @@ class Daemon {
     // Step 1c: Check for bridge daemon updates (non-blocking)
     this._checkBridgeUpdate().catch(() => {})
 
+    // Step 1d (#195014): re-sync the local Hive inbox from the server's message history. A
+    // reinstall, a wiped ~/.iris or a new install on this node gets every message back. Non-blocking;
+    // an unreachable server leaves the local inbox as it is. Off with IRIS_INBOX_SYNC=0.
+    if (process.env.IRIS_INBOX_SYNC !== '0') {
+      this._syncHiveInbox().catch(() => {})
+    }
+
     // Step 2: Connect to Pusher
     const pusherKey = heartbeatResult.pusher_key || this.config.pusherKey
     const pusherCluster = heartbeatResult.pusher_cluster || this.config.pusherCluster
@@ -805,6 +812,21 @@ class Daemon {
     this.running = true
     this._writeStatusFile()
     console.log(`[daemon] Ready — waiting for tasks...${this.paused ? ' (PAUSED)' : ''}`)
+  }
+
+  /** Page the server's history for this machine into ~/.iris/hive/inbox (#195014). */
+  async _syncHiveInbox () {
+    const store = require('../lib/hive-inbox-store')
+    const dir = store.assertOutsideInstall(store.inboxDir(), store.installRoots())
+    const r = await store.syncFromServer(this.cloud, dir)
+    if (r.error) {
+      console.warn(`[hive-inbox] History re-sync skipped: ${r.error}`)
+    } else if (r.added || r.updated || r.pushedArchives) {
+      console.log(`[hive-inbox] Re-synced from history: ${r.added} restored, ${r.updated} updated, ${r.pushedArchives} local clear(s) sent to the server`)
+    }
+    try { store.prune(dir) } catch { /* housekeeping only */ }
+    this._inboxSync = { ...r, at: new Date().toISOString() }
+    return r
   }
 
   // ─── Pause/Resume Kill Switch ─────────────────────────────────
