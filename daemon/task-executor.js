@@ -5474,9 +5474,12 @@ exit 1
       }
     }
 
-    const inboxDir = path.join(os.homedir(), '.iris', 'hive', 'inbox')
+    // #195014 — the inbox lives outside the install folder, which an update swaps and a reinstall
+    // deletes. Refuse to write it anywhere else.
+    const inboxStore = require('../lib/hive-inbox-store')
+    const inboxDir = inboxStore.assertOutsideInstall(inboxStore.inboxDir(), inboxStore.installRoots())
     fs.mkdirSync(inboxDir, { recursive: true })
-    const manifestPath = path.join(inboxDir, '.manifest.jsonl')
+    const manifestPath = inboxStore.manifestPath(inboxDir)
 
     // #194930 — the server keeps a message until this daemon confirms it and offers it again if
     // the confirmation was lost, so the same task can arrive twice. One row per task.
@@ -5578,7 +5581,7 @@ exit 1
         return
       }
     } else if (inboxType === 'link') {
-      const fileName = `${timestamp}_link.txt`
+      const fileName = `${timestamp}_${id}_link.txt` // #195014: the id, or two in one second share a file
       const fullPath = path.join(inboxDir, fileName)
       const content = `${config.url || msgText}\n${msgText !== (config.url || '') ? '\n' + msgText : ''}`
       fs.writeFileSync(fullPath, content.trim() + '\n')
@@ -5586,7 +5589,7 @@ exit 1
       savedFile = fileName
     } else {
       // Text
-      const fileName = `${timestamp}_message.txt`
+      const fileName = `${timestamp}_${id}_message.txt` // #195014: the id, or two in one second overwrite each other
       const fullPath = path.join(inboxDir, fileName)
       fs.writeFileSync(fullPath, msgText + '\n')
       sizeBytes = Buffer.byteLength(msgText, 'utf-8')
@@ -5619,11 +5622,15 @@ exit 1
       // the body and this manifest row on first open. Absent/false behaves exactly as before,
       // so an older reader simply ignores it rather than breaking.
       burn: config.burn === true,
+      // #195014 — "clear" archives (restorable for 30 days) instead of deleting.
+      archived_at: null,
     }
     fs.appendFileSync(manifestPath, JSON.stringify(entry) + '\n')
     console.log(`[hive-inbox] Saved ${inboxType} from ${senderName}: ${savedFile}`)
 
-    // Phase 4: Auto-prune old items (>14 days) — runs after every save
+    // Housekeeping after every save. No longer "delete everything older than 14 days" (#195014):
+    // messages are kept; only archived rows past their 30-day restore window, and received FILE
+    // bytes past 14 days, are removed.
     this._pruneHiveInbox(inboxDir, manifestPath)
 
     // Return the saved entry so callers can deep-link the notification
@@ -5632,34 +5639,14 @@ exit 1
   }
 
   /**
-   * Remove inbox items older than 14 days. Runs after every inbox save
-   * and on daemon startup (called from constructor or first task).
+   * Inbox housekeeping (#195014): see lib/hive-inbox-store.js prune(). Messages are never
+   * removed for their age; archived ones are, once past the 30-day restore window.
    */
-  _pruneHiveInbox (inboxDir, manifestPath) {
+  _pruneHiveInbox (inboxDir) {
     try {
-      if (!fs.existsSync(manifestPath)) return
-      const raw = fs.readFileSync(manifestPath, 'utf-8').trim()
-      if (!raw) return
-      const lines = raw.split('\n')
-      const cutoff = Date.now() - 14 * 24 * 60 * 60 * 1000
-      const keep = []
-      let pruned = 0
-      for (const line of lines) {
-        try {
-          const item = JSON.parse(line)
-          if (new Date(item.received_at).getTime() < cutoff) {
-            // Delete file from disk
-            const filePath = path.join(inboxDir, item.file)
-            try { if (fs.existsSync(filePath)) fs.unlinkSync(filePath) } catch {}
-            pruned++
-          } else {
-            keep.push(line)
-          }
-        } catch { keep.push(line) } // keep unparseable lines
-      }
-      if (pruned > 0) {
-        fs.writeFileSync(manifestPath, keep.join('\n') + (keep.length ? '\n' : ''))
-        console.log(`[hive-inbox] Pruned ${pruned} item(s) older than 14 days`)
+      const { removed, payloads } = require('../lib/hive-inbox-store').prune(inboxDir)
+      if (removed || payloads) {
+        console.log(`[hive-inbox] Removed ${removed} archived item(s) past the 30-day restore window; ${payloads} old file payload(s)`)
       }
     } catch (err) {
       console.warn(`[hive-inbox] Prune failed: ${err.message}`)
