@@ -4004,6 +4004,18 @@ app.get('/api/sessions/codex', (req, res) => {
   }
 })
 
+// Grok Build sessions — read from $GROK_HOME/sessions. List-only, like Codex.
+app.get('/api/sessions/grok', (req, res) => {
+  try {
+    const { listGrokSessions } = require('./lib/grok-sessions')
+    const limit = Math.min(parseInt(req.query.limit) || 20, 100)
+    res.json({ sessions: listGrokSessions(fs, process.env, limit) })
+  } catch (err) {
+    console.log(`[grok] List sessions failed: ${err.message}`)
+    res.json({ sessions: [], error: err.message })
+  }
+})
+
 app.get('/api/sessions/ollama', (req, res) => {
   const limit = parseInt(req.query.limit) || 50
   const sessions = []

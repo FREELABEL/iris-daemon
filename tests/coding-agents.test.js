@@ -15,8 +15,8 @@ test('the shipped registry loads with no problems', () => {
 })
 
 test('the session report asks for exactly the providers it asked for before the registry', () => {
-  // _refreshSessionCache hard-coded these five until #194315. Same routes, same fleet names.
-  const before = [['claude-code', 'claude_code'], ['opencode', 'opencode'], ['ollama', 'ollama'], ['codex', 'codex'], ['acp', 'acp']]
+  // _refreshSessionCache hard-coded five of these until #194315; Grok came after. Same routes, same fleet names.
+  const before = [['claude-code', 'claude_code'], ['opencode', 'opencode'], ['ollama', 'ollama'], ['codex', 'codex'], ['acp', 'acp'], ['grok', 'grok']]
   const now = collectors(reg).map((c) => [c.slug, c.name])
   assert.deepStrictEqual(new Set(now.map(String)), new Set(before.map(String)))
   assert.strictEqual(now.length, before.length, 'a collector is asked twice')

@@ -22,7 +22,8 @@ const { sessionLabel } = require('./session-label')
 const PROVIDERS = [
   { slug: 'claude-code', name: 'claude_code' },
   { slug: 'opencode', name: 'opencode' }, // includes IRIS Desktop's SQLite sessions
-  { slug: 'codex', name: 'codex' }
+  { slug: 'codex', name: 'codex' },
+  { slug: 'grok', name: 'grok' }
 ]
 
 const LIMIT = 1000
