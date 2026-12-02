@@ -88,12 +88,13 @@ function complete (report) {
 }
 
 /** The local bridge, as the session refresh in index.js asks it — with room for a 1000-row list. */
-function bridgeGetJson (path, { port = parseInt(process.env.A2A_PORT || '3200', 10), timeoutMs = BRIDGE_TIMEOUT_MS } = {}) {
+function bridgeGetJson (path, { port = require('./session-status').bridgeTarget().port, timeoutMs = BRIDGE_TIMEOUT_MS } = {}) {
   let token = null
   try { token = require('../lib/bridge-auth').getToken() } catch { token = null }
   return new Promise((resolve) => {
     const req = http.get({
-      host: 'localhost',
+      // 127.0.0.1, where the bridge listens — `localhost` is ::1 first on Windows (#195015).
+      host: require('./session-status').bridgeTarget().host,
       port,
       path,
       headers: token ? { 'X-Bridge-Key': token, Accept: 'application/json' } : { Accept: 'application/json' }

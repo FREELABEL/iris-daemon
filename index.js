@@ -60,6 +60,11 @@ app.use((req, res, next) => {
 
 const PORT = process.env.BRIDGE_PORT || 3200
 
+// Windows has no HOME (it has USERPROFILE), and 31 routes here build paths from process.env.HOME:
+// `path.join(undefined, '.claude', …)` throws, the route answers { sessions: [] }, and a Windows
+// machine reported no Claude Code or OpenCode sessions at all (#195015). The user's home, once.
+if (!process.env.HOME) process.env.HOME = require('os').homedir()
+
 // ─── Auth — protect mutating endpoints with auto-generated token ───
 const { bridgeAuth, getToken, TOKEN_PATH } = require('./lib/bridge-auth')
 // Repeat TCC denials collapse to one block per process here rather than per call site —

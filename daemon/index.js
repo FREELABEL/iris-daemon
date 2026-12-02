@@ -594,6 +594,7 @@ class Daemon {
         sessions: this._sessionsReportable === true ? this._getLocalSessions() : [],
         truncated: this._cachedSessionsTruncated,
         unreachable: this._cachedSessionsUnreachable,
+        reason: this._sessionsUnreportedReason || (this._sessionsReportable === true ? null : 'the first session refresh has not finished yet'),
       }),
       session_capabilities: this._getSessionCapabilities(),
       // Which LOCAL DATA SOURCES this machine can actually serve right now, with a
@@ -3122,16 +3123,20 @@ LIMIT ${limit}
    * does not need it — see iris-daemon 49130dd.
    */
   async _refreshSessionCache () {
+    // Why a provider could not be asked, per provider — so a refresh that reaches nothing says why
+    // on the heartbeat instead of only in a log nobody reads (#195015).
+    const failures = []
+    const target = require('./session-status').bridgeTarget()
     try {
-      const a2aPort = parseInt(process.env.A2A_PORT || '3200', 10)
       const http = require('http')
       let token = null
       try { token = require('../lib/bridge-auth').getToken() } catch { token = null }
 
       const getJson = (path) => new Promise((resolve) => {
+        const fail = (why) => { failures.push({ path, why }); resolve(null) }
         const req = http.get({
-          host: 'localhost',
-          port: a2aPort,
+          host: target.host,
+          port: target.port,
           path,
           headers: token ? { 'X-Bridge-Key': token, Accept: 'application/json' } : { Accept: 'application/json' }
         }, (res) => {
@@ -3143,14 +3148,14 @@ LIMIT ${limit}
             // broken.
             if (res.statusCode !== 200) {
               console.log(`[sessions] ${path} -> HTTP ${res.statusCode}`)
-              resolve(null)
+              fail(`HTTP ${res.statusCode}`)
               return
             }
-            try { resolve(JSON.parse(body)) } catch { resolve(null) }
+            try { resolve(JSON.parse(body)) } catch { fail('not JSON') }
           })
         })
-        req.on('error', () => resolve(null))
-        req.setTimeout(5000, () => { req.destroy(); resolve(null) })
+        req.on('error', (e) => fail(e && e.code ? e.code : 'connection error'))
+        req.setTimeout(5000, () => { req.destroy(); fail('timed out after 5 s') })
       })
 
       // Which session sources to ask comes from registry/coding-agents.yaml (#194315), not from a
@@ -3284,6 +3289,7 @@ LIMIT ${limit}
       // providers we could not reach are named so the gap is visible rather than implied by
       // an absence.
       this._sessionsReportable = unreachable.length < providers.length
+      this._sessionsUnreportedReason = this._sessionsReportable ? null : require('./session-status').unreportedReason(failures, target)
       if (unreachable.length) {
         console.warn(`[sessions] could not reach: ${unreachable.join(', ')} — their sessions are UNKNOWN, not zero`)
       }
@@ -3298,6 +3304,7 @@ LIMIT ${limit}
       // the heartbeat will omit the field entirely, so the server preserves the old list
       // without re-timestamping it as freshly confirmed.
       this._sessionsReportable = false
+      this._sessionsUnreportedReason = `the session refresh failed: ${(err && err.message) || 'unknown error'}`
       console.warn(`[sessions] refresh failed, not reporting this cycle: ${err && err.message}`)
     }
   }
