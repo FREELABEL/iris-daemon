@@ -623,6 +623,9 @@ class Daemon {
       // commit also rides inside it as build metadata ("2.0.0+<sha>[.drift]") — visible in the
       // fleet with no server change.
       ...versionFields(),
+      // Background auto-update (#195099): on or off, last check, last result (from → to). The hub
+      // keeps only whitelisted keys; until this one is, it is visible locally (iris hive doctor).
+      ...(this.autoUpdate ? { daemon_auto_update: this.autoUpdate.report() } : {}),
       // Separate from the package version on purpose: this is the CONTRACT version for what
       // the daemon can serve. Bump it when capabilities change, so the cloud can answer "is
       // this node new enough for X" without string-comparing release numbers.
@@ -812,7 +815,36 @@ class Daemon {
 
     this.running = true
     this._writeStatusFile()
+    this._startAutoUpdate()
     console.log(`[daemon] Ready — waiting for tasks...${this.paused ? ' (PAUSED)' : ''}`)
+  }
+
+  /**
+   * Background auto-update (#195099): a few minutes after start, then every ~6 h with jitter, move
+   * to the CI-gated stable pin through `iris daemon update` — never while work is running. See
+   * lib/auto-update.js. A failure here must never stop the daemon.
+   */
+  _startAutoUpdate () {
+    try {
+      const au = require('../lib/auto-update')
+      this.autoUpdate = new au.AutoUpdater({
+        runningCommit: () => {
+          try {
+            const c = require('../lib/version-manifest').running().report().daemon_commit
+            return /^[0-9a-f]{40}$/.test(c) ? c : null
+          } catch { return null }
+        },
+        busy: () => au.busyReason({
+          runningTasks: this._slotsInUse(),
+          pendingTasks: this.pendingTaskIds ? this.pendingTaskIds.size : 0,
+          queuedTasks: this.executor && this.executor.gate && typeof this.executor.gate.queuedCount === 'function' ? this.executor.gate.queuedCount() : 0,
+          sessions: this._cachedSessions || []
+        })
+      })
+      this.autoUpdate.start()
+    } catch (e) {
+      console.error(`[auto-update] not started: ${e.message}`)
+    }
   }
 
   /** Page the server's history for this machine into ~/.iris/hive/inbox (#195014). */
@@ -3360,6 +3392,7 @@ LIMIT ${limit}
 
     console.log(`\n[daemon] Shutting down (${signal})...`)
 
+    if (this.autoUpdate) this.autoUpdate.stop()
     if (this.localModels) this.localModels.stop()
     if (this._inferenceTimer) clearInterval(this._inferenceTimer)
     if (this.inference) this.inference.stop()
