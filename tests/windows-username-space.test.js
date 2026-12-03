@@ -66,3 +66,53 @@ test('the free-form shell path is unchanged: /s strips one layer, the command su
   const { args } = shellFor(cmd, 'win32')
   assert.strictEqual(cmdSlashS(args[args.length - 1]), cmd)
 })
+
+// ---------------------------------------------------------------------------
+// execute_file: a .cmd/.bat already on the node, run through interpreterFor().
+// The old call site spread [...interp.args, scriptPath, ...extra] without
+// verbatim args, so node quoted the path once and /s stripped that pair — the
+// same split as above, on a different task type.
+// ---------------------------------------------------------------------------
+
+const { interpreterFor, fileInvocationFor } = require('../lib/shell-for-platform')
+
+// What node (MSVCRT rules, no verbatim) puts on the command line for an argument.
+const msvcrtQuote = (a) => (/[\s"]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a)
+
+test('the model reproduces the OLD execute_file split for a .cmd under a spaced profile', () => {
+  const p = 'C:\\Users\\First Last\\.iris\\data\\run.cmd'
+  const interp = interpreterFor('.cmd', 'win32')
+  const oldArgs = [...interp.args, p]
+  // cmd.exe's command line after /c, as node would have written it.
+  const trailing = oldArgs.slice(3).map(msvcrtQuote).join(' ')
+  assert.strictEqual(programOf(cmdSlashS(trailing)), 'C:\\Users\\First')
+})
+
+for (const ext of ['.cmd', '.bat', '.txt']) {
+  for (const profile of PROFILES) {
+    test(`execute_file ${ext} under "${profile}" runs the whole path`, () => {
+      const p = `${profile}\\.iris\\data\\run${ext}`
+      const inv = fileInvocationFor(interpreterFor(ext, 'win32'), p, [], 'win32')
+      assert.match(inv.cmd, /cmd\.exe$/i)
+      assert.deepStrictEqual(inv.args.slice(0, 3), ['/d', '/s', '/c'])
+      assert.strictEqual(inv.args.length, 4, 'cmd.exe gets ONE verbatim trailing argument')
+      assert.strictEqual(inv.spawnOptions.windowsVerbatimArguments, true)
+      assert.strictEqual(programOf(cmdSlashS(inv.args[3])), p)
+    })
+  }
+}
+
+test('execute_file passes script args through, quoting the ones cmd.exe would split', () => {
+  const p = 'C:\\Users\\First Last\\run.cmd'
+  const inv = fileInvocationFor(interpreterFor('.cmd', 'win32'), p, ['plain', 'two words', 'a&b'], 'win32')
+  assert.strictEqual(cmdSlashS(inv.args[3]), `"${p}" plain "two words" "a&b"`)
+})
+
+test('non-cmd interpreters and posix keep the plain argv form', () => {
+  const py = fileInvocationFor(interpreterFor('.py', 'win32'), 'C:\\Users\\First Last\\a.py', ['x'], 'win32')
+  assert.deepStrictEqual(py.args, ['C:\\Users\\First Last\\a.py', 'x'], 'node quotes argv correctly for python')
+  assert.deepStrictEqual(py.spawnOptions, {})
+  const sh = fileInvocationFor(interpreterFor('.sh', 'linux'), '/home/first last/a.sh', [], 'linux')
+  assert.strictEqual(sh.cmd, '/bin/bash')
+  assert.deepStrictEqual(sh.args, ['/home/first last/a.sh'])
+})
