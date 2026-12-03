@@ -8,31 +8,58 @@ const fs = require('fs')
 const os = require('os')
 const path = require('path')
 const {
-  toolOfEngineVersion, toolOfOpencodeRow, readClaudeLive, annotateSessions, identifyEngines, runState
+  toolOfEngineVersion, toolOfOpencodeRow, sharedStoreOwner, readClaudeLive, annotateSessions, identifyEngines, runState
 } = require('../lib/agent-sessions')
 const { agentOf } = require('../lib/coding-agents')
 
 const NOW = Date.parse('2026-12-02T12:00:00Z')
 const ago = (s) => new Date(NOW - s * 1000).toISOString()
 
-test('an IRIS build is told from stock opencode by its version', () => {
+test('a version proves IRIS only when IRIS-marked; an unmarked one proves nothing (#195094)', () => {
   assert.strictEqual(toolOfEngineVersion('1.18.23-iris.3.2037'), 'iris')
-  assert.strictEqual(toolOfEngineVersion('1.3.4'), 'opencode')
-  assert.strictEqual(toolOfEngineVersion('0.0.0-dev-202612021200'), 'opencode')
-  assert.strictEqual(toolOfEngineVersion('1.2.0-irisx'), 'opencode') // a word that merely starts with "iris"
+  // IRIS Desktop stamps its own release into every session, the iris CLI its own: both unmarked.
+  assert.strictEqual(toolOfEngineVersion('1.18.242'), null)
+  assert.strictEqual(toolOfEngineVersion('1.5.87'), null)
+  assert.strictEqual(toolOfEngineVersion('0.0.0-dev-202612021200'), null)
+  assert.strictEqual(toolOfEngineVersion('1.2.0-irisx'), null) // a word that merely starts with "iris"
   assert.strictEqual(toolOfEngineVersion(''), null)
   assert.strictEqual(toolOfEngineVersion(undefined), null)
 })
 
-test('an opencode-collector row: version first, then store location, then the server that holds it', () => {
+test('an opencode-collector row: marked version, IRIS-only store, server, then the shared store owner', () => {
   const home = '/Users/me'
-  assert.strictEqual(toolOfOpencodeRow({ version: '1.3.4', store: '/Users/me/.iris/accounts/default' }, home), 'opencode')
-  assert.strictEqual(toolOfOpencodeRow({ version: '1.14.0-iris.2', store: '/Users/me/.local/share' }, home), 'iris')
+  // Desktop's per-account home with Desktop's plain release number: IRIS (was OpenCode before #195094).
+  assert.strictEqual(toolOfOpencodeRow({ version: '1.18.242', store: '/Users/me/.iris/accounts/default' }, home), 'iris')
   assert.strictEqual(toolOfOpencodeRow({ store: '/Users/me/.iris/accounts/work' }, home), 'iris')
-  assert.strictEqual(toolOfOpencodeRow({ store: '/Users/me/.local/share' }, home), 'opencode')
-  assert.strictEqual(toolOfOpencodeRow({ store: '/Users/me/.iris-backup' }, home), 'opencode') // a sibling, not inside
-  assert.strictEqual(toolOfOpencodeRow({ server_tool: 'iris' }, home), 'iris')
-  assert.strictEqual(toolOfOpencodeRow({}, home), 'opencode')
+  // The iris CLI's own data dir.
+  assert.strictEqual(toolOfOpencodeRow({ store: '/Users/me/.local/share/iris' }, home), 'iris')
+  assert.strictEqual(toolOfOpencodeRow({ store: '/data/x/iris' }, home, { env: { XDG_DATA_HOME: '/data/x' } }), 'iris')
+  assert.strictEqual(toolOfOpencodeRow({ version: '1.14.0-iris.2', store: '/Users/me/.local/share' }, home), 'iris')
+  // The shared store: whoever is installed, else no signal.
+  assert.strictEqual(toolOfOpencodeRow({ version: '1.3.4', store: '/Users/me/.local/share' }, home), null)
+  assert.strictEqual(toolOfOpencodeRow({ version: '1.3.4', store: '/Users/me/.local/share' }, home, { shared: 'opencode' }), 'opencode')
+  assert.strictEqual(toolOfOpencodeRow({ version: '1.5.87', store: '/Users/me/.local/share' }, home, { shared: 'iris' }), 'iris')
+  assert.strictEqual(toolOfOpencodeRow({ store: '/Users/me/.iris-backup' }, home), null) // a sibling, not inside
+  // The server that holds it beats the machine-wide guess.
+  assert.strictEqual(toolOfOpencodeRow({ server_tool: 'iris' }, home, { shared: 'opencode' }), 'iris')
+  assert.strictEqual(toolOfOpencodeRow({ server_tool: 'opencode' }, home, { shared: 'iris' }), 'opencode')
+  assert.strictEqual(toolOfOpencodeRow({ source: 'iris_desktop' }, home), null) // where it was read, not whose
+  assert.strictEqual(toolOfOpencodeRow({}, home), null)
+})
+
+test('shared store owner: whichever of IRIS and stock OpenCode is installed, null when both or neither', () => {
+  const home = '/home/u'
+  const own = (paths, extra = {}) => sharedStoreOwner({ home, env: { PATH: '/usr/bin:/opt/oc/bin' }, platform: 'linux', exists: (p) => paths.includes(p), ...extra })
+  assert.strictEqual(own(['/home/u/.iris/bin/iris']), 'iris')                     // the iris CLI
+  assert.strictEqual(own(['/home/u/.iris/accounts']), 'iris')                     // Desktop's data homes
+  assert.strictEqual(own(['/opt/oc/bin/opencode']), 'opencode')                    // opencode on PATH
+  assert.strictEqual(own(['/home/u/.opencode/bin/opencode']), 'opencode')         // its installer's dir
+  assert.strictEqual(own(['/home/u/.iris/bin/iris', '/opt/oc/bin/opencode']), null)
+  assert.strictEqual(own([]), null)
+  assert.strictEqual(own([], { procs: [{ tool: 'opencode', kind: 'session' }] }), 'opencode') // running counts
+  assert.strictEqual(sharedStoreOwner({ home: '/Users/u', env: { PATH: '' }, platform: 'darwin', exists: (p) => p === '/Applications/IRIS.app' }), 'iris')
+  assert.strictEqual(sharedStoreOwner({ home: 'C:\\Users\\u', env: { Path: 'C:\\oc' }, platform: 'win32', exists: (p) => /opencode\.cmd$/.test(p) }), 'opencode')
+  assert.strictEqual(own([], { exists: () => { throw new Error('EACCES') } }), null) // never throws
 })
 
 test("Claude Code's live records: .json only (never the .key beside it), remote URL only when exact", () => {
@@ -68,6 +95,8 @@ test('every row gets one tool label; IRIS and OpenCode rows from one collector s
     { session_id: 'ses_desk', provider: 'opencode', tool: 'iris', tool_version: '1.18.23-iris.3.2037', created_at: ago(3600), updated_at: ago(20), activity: 'working', server: 'http://127.0.0.1:49244' },
     { session_id: 'ses_stock', provider: 'opencode', tool: 'opencode', tool_version: '1.3.4', updated_at: ago(7200), project_path: '/srv/app' },
     { session_id: 'ses_untagged', provider: 'opencode', version: '1.18.23-iris.1', updated_at: ago(9000) }, // from an older route
+    { session_id: 'ses_on_engine', provider: 'opencode', version: '1.18.242', updated_at: ago(9500), server: 'http://127.0.0.1:4096' }, // its server says
+    { session_id: 'ses_unknown', provider: 'opencode', version: '1.18.242', updated_at: ago(9600) }, // nothing says
     { session_id: 'cc1', provider: 'claude_code', updated_at: ago(10) },
     { session_id: 'g1', provider: 'grok', updated_at: ago(100) },
     { session_id: 'a1', provider: 'acp', agent: 'gemini', updated_at: ago(100) }
@@ -87,7 +116,7 @@ test('every row gets one tool label; IRIS and OpenCode rows from one collector s
   const by = Object.fromEntries(out.map((r) => [r.session_id, r]))
   assert.deepStrictEqual(
     Object.fromEntries(out.map((r) => [r.session_id, r.tool_name])),
-    { ses_desk: 'IRIS', ses_stock: 'OpenCode', ses_untagged: 'IRIS', cc1: 'Claude Code', g1: 'Grok Build', a1: 'Gemini CLI', [`proc-aider-77-${Date.parse('2026-12-02T11:00:00Z') / 1000}`]: 'Aider' }
+    { ses_desk: 'IRIS', ses_stock: 'OpenCode', ses_untagged: 'IRIS', ses_on_engine: 'OpenCode', ses_unknown: null, cc1: 'Claude Code', g1: 'Grok Build', a1: 'Gemini CLI', [`proc-aider-77-${Date.parse('2026-12-02T11:00:00Z') / 1000}`]: 'Aider' }
   )
   assert.deepStrictEqual(by.ses_desk.open, { kind: 'engine', url: 'http://127.0.0.1:49244' })
   assert.strictEqual(by.ses_desk.run_state, 'working')
@@ -151,8 +180,8 @@ test('engines: a published IRIS record, an engine process, then the server\'s ow
   assert.deepStrictEqual(engines, [
     { url: 'http://127.0.0.1:49244', tool: 'iris' },
     { url: 'http://127.0.0.1:4096', tool: 'opencode' }, // the process said opencode; the health is not asked again
-    { url: 'http://127.0.0.1:5000', tool: 'iris' },
-    { url: 'http://127.0.0.1:5001', tool: 'opencode' }
+    { url: 'http://127.0.0.1:5000', tool: 'iris' }
+    // 5001's unmarked version identifies nothing: IRIS Desktop's engine reports one too (#195094).
   ])
 })
 
