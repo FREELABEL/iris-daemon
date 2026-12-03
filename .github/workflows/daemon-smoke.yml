@@ -47,6 +47,11 @@ jobs:
           git config --global init.defaultBranch main
           node --test tests/work-files.test.js
 
+      # Background auto-update (#195099): schedule, skip-when-busy, pin + checksum, rollback record,
+      # opt-out, and the stable pin builder against a real commit archive.
+      - name: background auto-update and the stable pin
+        run: node --test tests/auto-update.test.js tests/stable-pin.test.js
+
       # Needs setsid, so it cannot run on a Mac: real daemonctl against systemctl/loginctl doubles,
       # user unit + linger for an account, system unit for root (#191615, #192964).
       - name: daemonctl under systemd — user unit, and system unit as root
@@ -108,6 +113,11 @@ jobs:
       - name: shell-for-platform unit tests
         shell: pwsh
         run: node --test tests/shell-for-platform.test.js
+
+      # The CLI under a user folder with a space, argv through a real spawn on Windows (#195099, #132).
+      - name: background auto-update on real Windows
+        shell: pwsh
+        run: node --test tests/auto-update.test.js
 
       - name: local IRIS server credentials on real Windows (no mode or uid; pid and loopback still apply)
         shell: pwsh

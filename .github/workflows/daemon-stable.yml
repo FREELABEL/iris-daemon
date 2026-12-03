@@ -1,0 +1,121 @@
+name: Daemon stable pin
+
+# #195099 — what every installed daemon auto-updates TO. Never main HEAD: a commit becomes stable
+# only after "Daemon Smoke (fresh-install gate)" passed on that exact commit, pushed to main.
+#
+# Publishes stable.json on the orphan branch `stable-pin` (read by clients from
+# raw.githubusercontent.com — no REST API, no rate limit) and moves the `daemon-stable` tag to the
+# same commit, for people and for `iris daemon update --ref daemon-stable` (the branch and the tag
+# have different names on purpose: a ref that named both would be ambiguous). The pin only moves FORWARD along main; to pin an older commit (a bad
+# release), run this workflow by hand with that commit and allow_backwards=true. To stop the whole
+# fleet from updating, run it by hand with hold=true.
+
+on:
+  workflow_run:
+    workflows: ['Daemon Smoke (fresh-install gate)']
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: 'full 40-hex commit to pin (default: keep the current pin)'
+        required: false
+      allow_backwards:
+        description: 'allow pinning a commit that is not a descendant of the current pin'
+        type: boolean
+        default: false
+      hold:
+        description: 'hold: every machine stops auto-updating until a later pin clears it'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: daemon-stable-pin
+  cancel-in-progress: false
+
+jobs:
+  pin:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Which commit
+        id: which
+        env:
+          EVENT: ${{ github.event_name }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          INPUT_SHA: ${{ inputs.commit }}
+          ALLOW_BACKWARDS: ${{ inputs.allow_backwards }}
+        run: |
+          set -euo pipefail
+          current=""
+          if git fetch -q origin refs/heads/stable-pin 2>/dev/null; then
+            current=$(git show FETCH_HEAD:stable.json | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).commit||""))')
+          fi
+          if [ "$EVENT" = "workflow_dispatch" ]; then sha="${INPUT_SHA:-$current}"; else sha="$RUN_SHA"; fi
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "not a full commit sha: '$sha'"; exit 1; }
+          git merge-base --is-ancestor "$sha" origin/main || { echo "$sha is not on main"; exit 1; }
+          if [ -n "$current" ] && [ "$sha" != "$current" ] && [ "$ALLOW_BACKWARDS" != "true" ]; then
+            if ! git merge-base --is-ancestor "$current" "$sha"; then
+              echo "$sha is not a descendant of the current pin $current — not moving backwards (an older smoke run finishing late)."
+              echo "skip=true" >> "$GITHUB_OUTPUT"; exit 0
+            fi
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+      - name: Build stable.json (download the client's tarball, verify it, checksum it)
+        if: steps.which.outputs.skip != 'true'
+        env:
+          SHA: ${{ steps.which.outputs.sha }}
+          HOLD: ${{ inputs.hold }}
+          CI_RUN_URL: ${{ github.event.workflow_run.html_url || format('{0}/{1}/actions/runs/{2}', github.server_url, github.repository, github.run_id) }}
+        run: |
+          set -euo pipefail
+          node scripts/stable-pin.js "$SHA" "$RUNNER_TEMP/stable.json"
+          if [ "${HOLD:-false}" = "true" ]; then
+            node -e 'const f=process.argv[1];const j=require(f);j.hold=true;require("fs").writeFileSync(f,JSON.stringify(j,null,2)+"\n")' "$RUNNER_TEMP/stable.json"
+          fi
+
+      - name: Publish to the daemon-stable branch and tag
+        if: steps.which.outputs.skip != 'true'
+        env:
+          SHA: ${{ steps.which.outputs.sha }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          work="$RUNNER_TEMP/pin"
+          rm -rf "$work"
+          if git ls-remote --exit-code --heads origin stable-pin >/dev/null; then
+            git fetch -q origin refs/heads/stable-pin
+            git worktree add -q --detach "$work" FETCH_HEAD
+          else
+            git worktree add -q --detach "$work" && (cd "$work" && git checkout -q --orphan stable-pin && git rm -rqf .)
+          fi
+          cp "$RUNNER_TEMP/stable.json" "$work/stable.json"
+          cd "$work"
+          git add stable.json
+          if git diff --cached --quiet; then echo "pin unchanged"; exit 0; fi
+          git commit -q -m "stable: ${SHA:0:7}"
+          git push -q origin HEAD:refs/heads/stable-pin
+          git tag -f daemon-stable "$SHA"
+          git push -q -f origin refs/tags/daemon-stable:refs/tags/daemon-stable
+          echo "### daemon-stable → \`${SHA:0:7}\`" >> "$GITHUB_STEP_SUMMARY"
+          cat stable.json >> "$GITHUB_STEP_SUMMARY"
