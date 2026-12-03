@@ -71,9 +71,11 @@ agents:
   # IRIS and OpenCode share ONE collector (the `opencode` bridge route, which is also the transport
   # for history, messages and answers), because IRIS is built on opencode and speaks its protocol.
   # They are still two tools: every row that route returns is labelled per session by
-  # lib/agent-tools.js toolOfOpencodeRow — the build that wrote the session (IRIS builds are
-  # versioned "<opencode>-iris.<n>", e.g. 1.18.23-iris.3.2037), else where its store lives
-  # (~/.iris → IRIS). Until #195015 every one of them was reported as opencode (#195015).
+  # lib/agent-sessions.js toolOfOpencodeRow — an IRIS-marked build ("<opencode>-iris.<n>"), else an
+  # IRIS-only store (~/.iris, <data>/iris → IRIS), else the server holding it, else — for the shared
+  # ~/.local/share/opencode store — whichever of the two is installed (#195094). An unmarked version
+  # proves nothing: IRIS Desktop writes its own plain release number. Until #195015 every one of them
+  # was reported as opencode.
   - id: opencode
     name: OpenCode
     vendor: SST

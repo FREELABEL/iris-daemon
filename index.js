@@ -4399,6 +4399,12 @@ app.get('/api/sessions/opencode', async (req, res) => {
   try {
     const ocDir = path.join(process.env.HOME, '.local', 'share', 'opencode', 'storage', 'session')
     const limit = parseInt(req.query.limit) || 50
+    // Who owns the shared opencode store on this machine (#195094) — existence checks only, once.
+    let sharedOwnerMemo
+    const sharedOwner = () => {
+      if (sharedOwnerMemo === undefined) { try { sharedOwnerMemo = require('./lib/agent-sessions').sharedStoreOwner() } catch { sharedOwnerMemo = null } }
+      return sharedOwnerMemo
+    }
     const sessions = []
 
     // Scan all project dirs for session JSON files (the 1.3.x CLI store). A machine with only
@@ -4453,8 +4459,9 @@ app.get('/api/sessions/opencode', async (req, res) => {
             updated_at: data.time && data.time.updated ? new Date(data.time.updated).toISOString() : null,
             message_count: messageCount,
             provider: 'opencode',
-            // Whose session (#195015): the build that wrote it, else this store's owner — stock OpenCode.
-            tool: require('./lib/agent-sessions').toolOfOpencodeRow({ version: data.version, store: path.dirname(path.dirname(ocDir)) }),
+            // Whose session (#195015, #195094): an IRIS-marked build, else whichever of IRIS and stock
+            // OpenCode is installed here — both write this shared store. null when both are.
+            tool: require('./lib/agent-sessions').toolOfOpencodeRow({ version: data.version, store: path.dirname(path.dirname(ocDir)) }, undefined, { shared: sharedOwner() }),
             tool_version: typeof data.version === 'string' && data.version ? data.version : null,
             summary: data.summary || null,
             parent_id: data.parentID || null
@@ -4470,7 +4477,7 @@ app.get('/api/sessions/opencode', async (req, res) => {
     // the running servers report what is live and any store not under ~/.iris/accounts.
     timer.mark('read_files')
     const { listDesktopSessions } = require('./lib/desktop-sessions')
-    const desktop = listDesktopSessions({ limit, readGitBranch })
+    const desktop = listDesktopSessions({ limit, readGitBranch, shared: sharedOwner() })
     timer.mark('desktop_sqlite')
     const { listServerSessions, mergeSessionRows } = require('./lib/server-sessions')
     const servers = await sessionServerCandidatesAsync()
