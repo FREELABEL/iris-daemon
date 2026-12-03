@@ -46,7 +46,7 @@ try {
 // Single local admission-control authority (idempotency + resource exclusion).
 const { AdmissionGate } = require('./admission-gate')
 const { BROWSER_LAUNCH_FAILURE_RE } = require('../lib/playwright-setup')
-const { shellFor, scriptFor, pathDelimiterFor, describeSpawnFailure, interpreterFor, generatedScriptFor, posixScriptPlan } = require('../lib/shell-for-platform')
+const { shellFor, scriptFor, pathDelimiterFor, describeSpawnFailure, interpreterFor, fileInvocationFor, generatedScriptFor, posixScriptPlan } = require('../lib/shell-for-platform')
 // The user_script branch calls these. 1ab5101 (2026-08-28) wired them in without importing them
 // and without defining getIsolationState, so every saved-script run that got past the pull died
 // on a ReferenceError (#186174). Nothing reached that line until the auth fixes, so it hid.
@@ -4782,8 +4782,12 @@ exit 1
           {
             const interp = interpreterFor(ext)
             if (interp.unsupported) { reject(new Error(interp.reason)); return }
-            cmd = interp.cmd
-            args = [...interp.args, fullScriptPath, ...(task.config?.args || [])]
+            // fileInvocationFor quotes a .cmd/.bat path for cmd.exe's /s and carries
+            // windowsVerbatimArguments — a path with a space split otherwise (#195046).
+            const inv = fileInvocationFor(interp, fullScriptPath, task.config?.args || [])
+            cmd = inv.cmd
+            args = inv.args
+            spawnOptions = inv.spawnOptions
           }
 
           // Optional cwd override (also sandboxed)

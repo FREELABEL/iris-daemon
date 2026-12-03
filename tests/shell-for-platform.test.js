@@ -109,7 +109,8 @@ test('win32 script: a .cmd run by cmd.exe — NOT a .sh run by bash', () => {
   assert.match(s.scriptPath, /\.cmd$/)
   assert.notStrictEqual(s.cmd, '/bin/bash')
   assert.match(s.cmd, /cmd\.exe$/i)
-  assert.strictEqual(unwrap(s.args[s.args.length - 1]), s.scriptPath, 'the script is the final argument')
+  // Two layers: /s strips the outer pair, the inner pair keeps a path with a space whole (#195046).
+  assert.strictEqual(unwrap(unwrap(s.args[s.args.length - 1])), s.scriptPath, 'the script is the final argument')
   assert.strictEqual(s.mode, null, 'Windows has no exec bit to set; chmod would be a no-op or throw')
 })
 
