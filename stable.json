@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "commit": "79bda83a1f2a9fcf550920ce44649acf0ddb6e9b",
+  "tarball_url": "https://codeload.github.com/FREELABEL/iris-daemon/tar.gz/79bda83a1f2a9fcf550920ce44649acf0ddb6e9b",
+  "tarball_sha256": "163a9fc855c1b35c86d18c0b3cc68793f229275faf24bc55b5448daf3917616e",
+  "published_at": "2026-12-03T04:47:28.638Z",
+  "hold": false,
+  "ci_run": "https://github.com/FREELABEL/iris-daemon/actions/runs/47037564933"
+}
