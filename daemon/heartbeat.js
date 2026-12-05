@@ -65,12 +65,32 @@ class Heartbeat {
     this.timer = setTimeout(() => this._tick(), this.currentIntervalMs)
   }
 
+  /**
+   * Send the next beat NOW instead of at the end of the interval (#195823): the owner sat back
+   * down at a machine lent while idle, and the hub must stop handing it work in seconds, not 30 s.
+   *
+   * Only while healthy (a hub we cannot reach gets its backoff, not a burst), at most once every
+   * 5 s, and never two at once: a beat already in flight is simply followed by another.
+   * Returns whether a beat was brought forward.
+   */
+  beatNow () {
+    if (this.timer === null || this.state !== 'closed') return false
+    const now = Date.now()
+    if (this._lastEarlyBeatAt && now - this._lastEarlyBeatAt < 5000) return false
+    this._lastEarlyBeatAt = now
+    if (this._inFlight) { this._beatAgain = true; return true }
+    clearTimeout(this.timer)
+    this.timer = setTimeout(() => this._tick(), 0)
+    return true
+  }
+
   async _tick () {
     // The reschedule lives in `finally` ON PURPOSE. This used to be
     //     await this.ping(); if (this.timer !== null) this._scheduleNext()
     // so a single REJECTION from ping() skipped the reschedule and ended the loop forever,
     // inside a process that stayed alive and kept reporting itself as a healthy node. One
     // unexpected throw retired a machine from the fleet silently (#182371).
+    this._inFlight = true
     try {
       await this.ping()
     } catch (err) {
@@ -78,10 +98,17 @@ class Heartbeat {
       // It must never be the reason the loop stops.
       console.error(`[heartbeat] tick error (loop continues): ${err && err.message}`)
     } finally {
+      this._inFlight = false
       this._checkWedged()
       // Only schedule next if we haven't been stopped.
       if (this.timer !== null) {
-        this._scheduleNext()
+        if (this._beatAgain) {
+          // beatNow() arrived while this beat was in flight: what it wanted to say is not in it.
+          this._beatAgain = false
+          this.timer = setTimeout(() => this._tick(), 0)
+        } else {
+          this._scheduleNext()
+        }
       }
     }
   }

@@ -5401,7 +5401,18 @@ exit 1
           }
         }
 
+        // #195825 — did this machine's own login for the runtime hit its usage limit? Read only a
+        // failed run, or one whose whole output is the message; remembered and put on the
+        // heartbeat so the hub sends unnamed work for this runtime elsewhere until it resets.
+        const limits = require('./runtime-limits').sharedRuntimeLimits()
+        const limited = limits.observe(runtime, { exitCode: code, stdout: stdoutLines, stderr: stderrLines })
+        if (limited) {
+          const when = new Date(limited.until).toISOString()
+          console.warn(`[executor] ${runtime} on this machine is at its usage limit until ${when}${limited.exact ? '' : ' (estimated)'} — reported to the hub`)
+          return reject(new Error(`${runtime} on this machine is at its usage limit until ${when}${limited.exact ? '' : ' (estimated — the tool did not say when it resets)'}. The task was not done; Hive will send ${runtime} work to another machine until then.`))
+        }
         if (code === 0) {
+          limits.clear(runtime)
           resolve({ exitCode: 0 })
         } else {
           reject(new Error(`Runtime ${runtime} exited with code ${code}`))

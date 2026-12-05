@@ -48,6 +48,10 @@ const { TunnelKeepAlive } = require('./tunnel-keepalive')
 const { PhoneEndpoint, readSettings: readPhoneSettings } = require('./phone-endpoint')
 const { MeshLlmSupervisor } = require('./mesh-llm-supervisor')
 const { startDeviceProbe, getDeviceReport } = require('./device-capabilities')
+// Epic #195822 — Hive as one fleet: owner presence (#195823), AI-login limits (#195825), iOS Simulator (#195826).
+const { Presence } = require('./presence')
+const { sharedRuntimeLimits } = require('./runtime-limits')
+const { startIosSimulatorProbe, iosSimulatorReport } = require('./ios-simulator')
 const { IrisA2AExecutor, buildAgentCard } = require('./a2a-executor')
 const { runScript, clampTimeout } = require('./script-runner')
 const { tccFixOneLine } = require('./tcc-notice')
@@ -357,6 +361,16 @@ class Daemon {
     // Radios and sensors (#187880). Async and backgrounded — the macOS probe takes ~4s and the
     // heartbeat only ever reads its cached result.
     startDeviceProbe()
+    startIosSimulatorProbe()
+    // Owner presence (#195823). Measures only when the owner chose "lend when idle"
+    // (~/.iris/lending.json). When the owner comes back, tell the hub NOW: the next beat would
+    // otherwise be up to 30 s away, and it keeps handing this machine shared work until then.
+    this.presence = new Presence({
+      onChange: ({ lendable }) => {
+        console.log(`[presence] ${lendable ? 'owner away — lending this machine' : 'owner is back — no new shared work'}`)
+        if (this.heartbeat) this.heartbeat.beatNow()
+      }
+    }).start()
 
     // Step 1: Authenticate with cloud and register as online
     console.log('[daemon] Authenticating with cloud...')
@@ -673,6 +687,8 @@ class Daemon {
             // a daemon that implements it — an older one would run its prompt as a shell command.
             session_abort: true,
             browser_use: require('./browser-use-task').browserUseCapability(),
+            // #195826: at least one AVAILABLE iOS runtime in `xcrun simctl`. Unknown is false.
+            ios_simulator: (iosSimulatorReport()?.runtimes?.length || 0) > 0,
             // #187922: the type plus which desktops this node can bring up (own / Lume VM / container).
             ...require('./computer-use-task').computerUseCapabilities()
           }
@@ -739,6 +755,14 @@ class Daemon {
       // Power/load truth so the cloud can SEE which nodes are on battery / hibernating and
       // route heavy (browser) work to AC-powered nodes. The daemon already computes this for
       // its own battery-aware throttling; we just surface it. Additive — no behavior change.
+      // #195823 — is the owner here, and do they lend this machine only when away. Always sent,
+      // `always` included, so the hub can show the choice and an old reading cannot linger.
+      ...(this.presence ? { presence: this.presence.report() } : {}),
+      // #195825 — open usage-limit windows on this machine's own AI logins. Always sent ({} too):
+      // the hub replaces the whole map, so a window that closed here closes there.
+      runtime_limits: sharedRuntimeLimits().report(),
+      // #195826 — the iOS runtimes, for people; routing reads task_capabilities.ios_simulator.
+      ...(iosSimulatorReport() ? { ios_simulator: iosSimulatorReport() } : {}),
       power: (this.resourceMonitor && this.resourceMonitor.capacity) ? {
         on_battery: this.resourceMonitor.capacity.on_battery,
         battery_pct: this.resourceMonitor.capacity.battery_pct,
