@@ -308,6 +308,35 @@ class Daemon {
       if (typeof this._atlasSyncTimeout.unref === 'function') this._atlasSyncTimeout.unref()
     }
 
+    // Step 0b3b: Shared space on disk (epic #195776) — keep ~/iris-space matching the projects the
+    // server lists for this machine: pull each, delete each project folder that came off (it came off
+    // because someone here can no longer see it). Runs the CLI's `iris hive space sync <this node>`
+    // every IRIS_SPACE_SYNC_SECONDS (default 120); never overlaps itself; waits for a node id.
+    // Off with IRIS_SPACE_SYNC=0.
+    if (process.env.IRIS_SPACE_SYNC !== '0' && !this._spaceSyncInterval) {
+      const every = Math.max(60, Number(process.env.IRIS_SPACE_SYNC_SECONDS) || 120) * 1000
+      let lastError = null
+      const runSpaceSync = () => {
+        if (this._spaceSyncRunning || !this.nodeId) return
+        this._spaceSyncRunning = true
+        require('../lib/space-sync').runOnce({ nodeId: this.nodeId })
+          .then((r) => {
+            this._spaceSyncReport = r
+            const err = r.error || r.skipped || null
+            // Say a failure once, not every two minutes; say it again when it changes.
+            if (err && err !== lastError) console.warn(`[space-sync] ${err}`)
+            lastError = err
+            if (r.removed && r.removed.length) console.log(`[space-sync] took off project(s) ${r.removed.join(', ')}: no longer on this machine`)
+            if (r.failed && r.failed.length) console.warn(`[space-sync] could not pull project(s) ${r.failed.join(', ')}`)
+          })
+          .catch((e) => console.warn(`[space-sync] run failed: ${e.message}`))
+          .finally(() => { this._spaceSyncRunning = false })
+      }
+      this._spaceSyncTimeout = setTimeout(runSpaceSync, 90 * 1000)
+      this._spaceSyncInterval = setInterval(runSpaceSync, every)
+      if (typeof this._spaceSyncTimeout.unref === 'function') this._spaceSyncTimeout.unref()
+    }
+
     // Step 0b4: Vault copies on drives (#193363) — when a drive is plugged in, catch up the vault
     // copies on it (`iris vault auto run`), and once a day rebuild lost copies on the vault's own
     // spares (`iris vault heal --auto`). The CLI does the work; this only notices mounts. Never
@@ -691,6 +720,8 @@ class Daemon {
       // Omitted until the first scan lands; the server then keeps what it had.
       ...(Array.isArray(this._workFilesReport) ? { work_files: this._workFilesReport } : {}),
       ...(this._atlasSyncReport ? { atlas_sync: this._atlasSyncReport } : {}),
+      // The last shared-space sync (epic #195776): projects on disk, any taken off, any that failed.
+      ...(this._spaceSyncReport ? { space_sync: this._spaceSyncReport } : {}),
       // Live free space on ~/.iris, plus the last failed state write (#188700). Omitted when the
       // platform cannot measure it; the cloud keeps the startup number then.
       ...((() => { try { const d = require('../lib/disk-report').diskReport(); return d ? { disk: d } : {} } catch { return {} } })()),
