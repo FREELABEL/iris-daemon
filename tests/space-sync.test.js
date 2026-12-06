@@ -61,3 +61,21 @@ test('#195844: the folder it deletes in is pinned by the daemon — $IRIS_SPACE_
   assert.strictEqual(spaceRoot({ IRIS_SPACE_HOME: '/data/home/iris-space' }, '/h'), '/data/home/iris-space')
   assert.strictEqual(spaceRoot({ IRIS_SPACE_HOME: 'relative/elsewhere' }, '/h'), '/h/iris-space')
 })
+
+test('writes ~/.iris/shared-folders: the listed projects on disk, one absolute path per line; a removed one drops out', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sps-root-'))
+  const shared = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'sps-home-')), '.iris', 'shared-folders')
+  for (const d of ['mia-722', 'ops-9']) fs.mkdirSync(path.join(root, d))
+  let iris = fakeIris({ out: body({ root, pulled: [{ bloq_id: 722, dir: 'mia-722', ok: true }, { bloq_id: 9, dir: 'ops-9', ok: false }, { bloq_id: 5, dir: 'never-pulled-5', ok: false }] }) })
+  let r = await runOnce({ nodeId: 'n1', irisBin: iris.bin, root, sharedFile: shared })
+  assert.strictEqual(r.folders, 2)
+  assert.strictEqual(fs.readFileSync(shared, 'utf8'), `${path.join(root, 'mia-722')}\n${path.join(root, 'ops-9')}\n`)
+  assert.strictEqual(fs.statSync(shared).mode & 0o777, 0o600)
+  iris = fakeIris({ out: body({ root, pulled: [{ bloq_id: 722, dir: 'mia-722', ok: true }], removed: [{ dir: 'ops-9', bloq_id: 9 }] }) })
+  r = await runOnce({ nodeId: 'n1', irisBin: iris.bin, root, sharedFile: shared })
+  assert.strictEqual(fs.readFileSync(shared, 'utf8'), `${path.join(root, 'mia-722')}\n`)
+  // a failed run (no parseable output) leaves the file as it was
+  iris = fakeIris({ exitCode: 1, out: 'boom' })
+  await runOnce({ nodeId: 'n1', irisBin: iris.bin, root, sharedFile: shared })
+  assert.strictEqual(fs.readFileSync(shared, 'utf8'), `${path.join(root, 'mia-722')}\n`)
+})

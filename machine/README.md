@@ -119,6 +119,11 @@ Two OS users. `iris` (uid 1000) runs the engine, the daemon and holds every key.
   --no-new-privs -- <cmd>`: sudo resets the environment, sets umask 007 (shared files stay readable by
   the engine), and the command can never gain privileges. To stop one: `iris-agent-run kill -TERM -- -<pgid>`
   (iris cannot signal iris-agent's processes directly; sudo relays TERM/INT/HUP).
+- Which folders members may open: the daemon's space sync writes `~/.iris/shared-folders` (one absolute
+  path per line, 0600, atomically) after every sync — the platform's projects on this machine, all under
+  `~/iris-space` (2770, group `iris-projects`, so iris-agent reads and writes them). A project that comes
+  off drops out of the file in the same run that deletes its folder. The engine also accepts
+  `IRIS_SHARED_FOLDERS` (`:`-separated).
 - `sudo` is the only set-uid program in the image; every other set-uid/set-gid bit is removed at build.
 - No-new-privs: the entrypoint no longer sets it for everything (it is inherited, and would stop the
   engine's sudo); the supervisor sets it for the daemon, configure, the phone step and the kit. The
