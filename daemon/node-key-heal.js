@@ -139,4 +139,25 @@ async function healNodeKey ({
   return { healed: true, reason: 'healed', apiKey, nodeId }
 }
 
-module.exports = { healNodeKey, readAccount, isRejectedKey, machineFingerprint, nodeApiUrl }
+/**
+ * The node key was rejected WHILE RUNNING (#195843): the platform rotates it when the owner cuts
+ * someone off from a shared machine. Pick up the new one without a restart:
+ *   1. a key on disk that differs from the one in use (written by `iris hive connect`, the machine
+ *      image's configure step, or another heal) is adopted as is;
+ *   2. otherwise re-register with the signed-in account (healNodeKey), which reclaims this node by its
+ *      fingerprint and returns its current key.
+ * Returns {apiKey, source: 'config'|'heal', nodeId?} or null. Never throws.
+ */
+async function pickUpNodeKey ({ currentKey, configPath, heal, readFile = (f) => require('fs').readFileSync(f, 'utf-8') }) {
+  try {
+    const onDisk = JSON.parse(readFile(configPath)).node_api_key
+    if (typeof onDisk === 'string' && onDisk && onDisk !== currentKey) return { apiKey: onDisk, source: 'config' }
+  } catch { /* no config: go on to heal */ }
+  try {
+    const r = await heal()
+    if (r && r.healed && r.apiKey) return { apiKey: r.apiKey, source: 'heal', nodeId: r.nodeId }
+  } catch { /* healNodeKey never throws; a stand-in might */ }
+  return null
+}
+
+module.exports = { healNodeKey, pickUpNodeKey, readAccount, isRejectedKey, machineFingerprint, nodeApiUrl }

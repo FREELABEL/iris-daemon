@@ -85,7 +85,7 @@ What holds on Railway, compared with the sandbox on iris-hive-001:
 
 | | Sandbox (Docker on our host) | Railway |
 |---|---|---|
-| Non-root | `reviewer`, caps 0, no-new-privs | same: `iris` (uid 1000), every capability dropped (checked: CapEff/CapBnd 0) and no-new-privs. Only `tini` (PID 1) and the entrypoint run as root |
+| Non-root | `reviewer`, caps 0, no-new-privs | `iris` (uid 1000), no effective capability, bounding set `setuid,setgid,audit_write` for its one sudo to `iris-agent`; no-new-privs on everything but the engine. The agent runs as `iris-agent` (below). Only `tini` (PID 1) and the entrypoint run as root |
 | Secrets | in `~/.iris` files | same, 0600; not in any argv, not in any process environment except the engine's own model key; never in logs (the daemon banner shows `node_live_…<last 4>`, iris-daemon#123) |
 | Neighbours | own bridge network, inter-container traffic off | one Railway project per machine (`RailwayProvider`), so its private network has nobody else on it |
 | Egress to private ranges | REJECTED in the container's netns (needs `NET_ADMIN`) | **not applied**: Railway grants no `NET_ADMIN`. The entrypoint tries and logs that it could not. The machine can reach anything public, which it needs to; there is no host LAN or tailnet behind it, which is what the rule protected on our host |
@@ -94,8 +94,52 @@ What holds on Railway, compared with the sandbox on iris-hive-001:
 | Inbound | no published ports | no domain, no port; only the relay reaches it, and only with a phone token (bad token: 401) |
 | Who sees the env | the host's `docker inspect` | Railway project members (our platform account): the variables hold the customer's node key and SDK token |
 
-The customer has a shell on their own machine, so they can read their own SDK token and node key.
-That is by design: both belong to them and are scoped to their account and this node.
+The owner has a shell on their own machine (as `iris`), so they can read their own SDK token and
+node key. That is by design: both belong to them and are scoped to their account and this node. The
+**agent** is different: on a shared machine anyone on it can prompt it, so it must not reach them.
+
+## Keys out of the agent's reach (#195839)
+
+Two OS users. `iris` (uid 1000) runs the engine, the daemon and holds every key. `iris-agent`
+(uid 1001, home `/data/agent`) runs the agent's commands. They share only the project folders.
+
+| | iris | iris-agent |
+|---|---|---|
+| `~/.iris` (sign-in, node key, engine password, chats) | 0700, files 0600 | no access |
+| `$HOME` (`/data/home`) | 0711 | may pass through, cannot list |
+| `~/projects`, `~/iris-space` | 2770 `iris:iris-projects` (setgid) | read/write (group `iris-projects`) |
+| engine's `/proc/<pid>/environ` (`IRIS_API_KEY`, engine password) | readable | no: another uid (and not ptrace-able) |
+| daemon API `127.0.0.1:3200` | yes | `GET /health` only, everything else 403 (`IRIS_DAEMON_LOCAL_UIDS=self`, daemon/local-peer.js) |
+| engine `127.0.0.1:4096` | with the password in `~/.iris` | 401 (no password) |
+| sudo | to `iris-agent` only (`/etc/sudoers.d/iris-agent`) | none |
+
+- The supervisor exports `IRIS_AGENT_USER=iris-agent` and `IRIS_AGENT_RUN=/usr/local/bin/iris-agent-run`
+  to the engine only. The engine's shell tool runs agent commands through it (or `sudo -n -u iris-agent`),
+  and scrubs secrets from the tool env itself. `iris-agent-run` = `sudo -n -u iris-agent -H -- setpriv
+  --no-new-privs -- <cmd>`: sudo resets the environment, sets umask 007 (shared files stay readable by
+  the engine), and the command can never gain privileges. To stop one: `iris-agent-run kill -TERM -- -<pgid>`
+  (iris cannot signal iris-agent's processes directly; sudo relays TERM/INT/HUP).
+- Which folders members may open: the daemon's space sync writes `~/.iris/shared-folders` (one absolute
+  path per line, 0600, atomically) after every sync — the platform's projects on this machine, all under
+  `~/iris-space` (2770, group `iris-projects`, so iris-agent reads and writes them). A project that comes
+  off drops out of the file in the same run that deletes its folder. The engine also accepts
+  `IRIS_SHARED_FOLDERS` (`:`-separated).
+- `sudo` is the only set-uid program in the image; every other set-uid/set-gid bit is removed at build.
+- No-new-privs: the entrypoint no longer sets it for everything (it is inherited, and would stop the
+  engine's sudo); the supervisor sets it for the daemon, configure, the phone step and the kit. The
+  capability bounding set of every `iris` process is `setuid,setgid,audit_write` (what sudo needs); `iris`
+  itself holds none. Do not run the container with `no-new-privileges` (`run-local.sh` no longer does).
+- `/proc` is not remounted with `hidepid` (that needs `CAP_SYS_ADMIN`, which Railway does not grant):
+  uid separation is what protects `/proc/<pid>/environ`. The agent can see that processes exist and their
+  command lines, which is why no secret is ever on a command line.
+- Every boot checks it: `~/.iris/machine/agent-isolation.json` says `isolated: true|false`. If sudo cannot
+  switch users on a platform, the engine starts without `IRIS_AGENT_USER` (as before) and the log says
+  `WARNING: agent isolation OFF`.
+- A volume from before this change: the entrypoint shares `~/projects` and `~/iris-space` with the group
+  once (marker `/data/.iris-shared-projects-v1`).
+- Proof, against a running container: `machine/test/agent-isolation.sh <container> <env-file>` plays the
+  agent the way the engine runs it (`env; cat /proc/*/environ`, the key files, the daemon API, sudo) and
+  fails if any key or the engine password is visible.
 
 ## Restarts
 

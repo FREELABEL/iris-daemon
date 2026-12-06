@@ -7,6 +7,7 @@ const fs = require('fs')
 const os = require('os')
 const path = require('path')
 const { PhoneEndpoint, liveUrls, signToken, signToken2, verifyToken, decodeViewer, extractToken, readSettings, MAX_TTL_S } = require('../daemon/phone-endpoint')
+const { NodeAccess } = require('../daemon/node-access')
 const { TunnelKeepAlive } = require('../daemon/tunnel-keepalive')
 
 // #194511 ADR-03 — the IRIS iPhone app reaches IRIS Desktop through a relay tunnel and this endpoint.
@@ -181,7 +182,7 @@ async function setup (t, opts = {}) {
   const free = await listen(probe)
   await new Promise((r) => probe.close(r))
   const home = makeHome({ ...opts, phone: { enabled: true, url: 'https://box-phone.t.heyiris.io', port: free }, enginePort })
-  const ep = new PhoneEndpoint({ getKey: () => KEY, getNodeId: () => NODE, home, log: () => {} })
+  const ep = new PhoneEndpoint({ getKey: opts.getKey || (() => KEY), getNodeId: () => NODE, access: opts.access, home, log: () => {} })
   ep.tick()
   await new Promise((r) => ep.server.once('listening', r))
   const port = ep.server.address().port
@@ -481,4 +482,162 @@ test('the heartbeat url follows the live relay; with no status it is the recorde
   const r = ep.report()
   assert.strictEqual(r.url, `https://${s.tunnel.name}.irishive.net`)
   assert.deepStrictEqual(r.urls, [`https://${s.tunnel.name}.irishive.net`])
+})
+
+// ---- #195843: removing someone cuts them off now ----
+
+const OWNER = { id: 100, name: 'Owner Person', role: 'owner' }
+const MEMBER = { id: 201, name: 'Test Member', role: 'trusted' }
+const ACCESS = (memberIds = [201], extra = {}) => ({ data: { node_id: NODE, mode: 'ask', owner_id: 100, member_ids: memberIds, member_pass_ttl_s: 3600, key_rotated_at: null, ...extra } })
+
+/** A NodeAccess whose platform answers with whatever `answer` holds (an object, or an error status). */
+function accessWith (answer) {
+  const box = { answer, calls: 0, rejected: 0 }
+  box.access = new NodeAccess({
+    getNodeId: () => NODE,
+    request: async (p) => {
+      box.calls++
+      assert.strictEqual(p, `/api/v6/nodes/${NODE}/access`)
+      if (typeof box.answer === 'number') { const e = new Error(`HTTP ${box.answer}`); e.statusCode = box.answer; throw e }
+      return box.answer
+    },
+    onKeyRejected: () => { box.rejected++ },
+    log: () => {}
+  })
+  return box
+}
+
+const pass = (viewer, ttlS = 3600) => signToken2({ key: KEY, nodeId: NODE, viewer, ttlS })
+
+test('a removed member → 403 "no longer a member"; the owner and a current member are fine', { timeout: 10000 }, async (t) => {
+  const box = accessWith(ACCESS([201]))
+  await box.access.sync()
+  const { port, eng } = await setup(t, { access: box.access })
+  assert.strictEqual((await get(port, '/session', { authorization: `Bearer ${pass(MEMBER)}` })).status, 200, 'member still listed')
+  assert.strictEqual((await get(port, '/session', { authorization: `Bearer ${pass(OWNER, 12 * 3600)}` })).status, 200, 'owner, 12 h pass')
+  assert.strictEqual((await get(port, '/session', { authorization: `Bearer ${signToken({ key: KEY, nodeId: NODE })}` })).status, 200, 'hp1 = owner')
+  const seen = eng.seen.length
+
+  box.answer = ACCESS([])
+  await box.access.sync()
+  const r = await get(port, '/session', { authorization: `Bearer ${pass(MEMBER)}` })
+  assert.strictEqual(r.status, 403)
+  assert.deepStrictEqual(JSON.parse(r.body), { error: 'no longer a member' })
+  assert.strictEqual((await upgrade(port, `/pty/abc/connect?iris_token=${pass(MEMBER)}`)).status, 403, 'the terminal too')
+  assert.strictEqual(eng.seen.length, seen, 'the engine never heard of the removed member')
+  assert.strictEqual((await get(port, '/session', { authorization: `Bearer ${pass(OWNER)}` })).status, 200, 'owner unaffected')
+  assert.strictEqual((await get(port, '/session', { authorization: `Bearer ${signToken({ key: KEY, nodeId: NODE })}` })).status, 200, 'hp1 unaffected')
+})
+
+test('a removed member\'s open event stream and terminal are closed on the next sync; the owner\'s stay open', { timeout: 10000 }, async (t) => {
+  const box = accessWith(ACCESS([201]))
+  await box.access.sync()
+  const { ep, port } = await setup(t, { access: box.access })
+  const openSse = (token) => new Promise((resolve, reject) => {
+    http.get({ host: '127.0.0.1', port, path: '/event/forever', headers: { authorization: `Bearer ${token}` } }, (res) => res.once('data', () => resolve(res))).on('error', reject)
+  })
+  const memberSse = await openSse(pass(MEMBER))
+  const memberWs = await upgrade(port, `/pty/abc/connect?iris_token=${pass(MEMBER)}`)
+  assert.strictEqual(memberWs.status, 101)
+  const ownerSse = await openSse(pass(OWNER))
+  let ownerClosed = false
+  ownerSse.on('close', () => { ownerClosed = true })
+  const ended = Promise.all([new Promise((r) => memberSse.on('close', r)), new Promise((r) => memberWs.socket.on('close', r))])
+
+  assert.strictEqual(ep.dropRemoved(), 0, 'still a member: nothing closed')
+  box.answer = ACCESS([])
+  await box.access.sync()
+  assert.strictEqual(ep.dropRemoved(), 2)
+  await ended
+  await new Promise((r) => setTimeout(r, 100))
+  assert.strictEqual(ownerClosed, false, 'the owner\'s stream is untouched')
+  ownerSse.destroy()
+})
+
+test('access never answered (older platform, 404) → today\'s behaviour: every valid pass works, 12 h member passes too', { timeout: 10000 }, async (t) => {
+  const box = accessWith(404)
+  await box.access.sync()
+  assert.strictEqual(box.access.known(), false)
+  const { port } = await setup(t, { access: box.access })
+  assert.strictEqual((await get(port, '/session', { authorization: `Bearer ${pass({ id: 999, name: 'Anyone', role: 'trusted' }, 12 * 3600)}` })).status, 200)
+  // and a network failure before the first answer is the same
+  const box2 = accessWith(503)
+  await box2.access.sync()
+  assert.strictEqual(box2.access.allows({ id: 999 }), true)
+  assert.strictEqual(box2.access.memberMaxTtlS(), null)
+})
+
+test('once answered, a later failure keeps the last list (a removal is not undone by an outage)', async () => {
+  const box = accessWith(ACCESS([]))
+  await box.access.sync()
+  assert.strictEqual(box.access.allows(MEMBER), false)
+  for (const status of [500, 503, 404]) {
+    box.answer = status
+    await box.access.sync()
+    assert.strictEqual(box.access.allows(MEMBER), false, `after ${status}`)
+  }
+  box.answer = { data: { owner_id: 'x' } }
+  await box.access.sync()
+  assert.strictEqual(box.access.allows(MEMBER), false, 'after a malformed answer')
+  box.answer = ACCESS([201], { node_id: 'another-node' })
+  await box.access.sync()
+  assert.strictEqual(box.access.allows(MEMBER), false, 'an answer for another node is ignored')
+})
+
+test('TTL cap: once the platform answers, a non-owner pass may live 1 h (+5 min skew); the owner keeps 12 h', { timeout: 10000 }, async (t) => {
+  const box = accessWith(ACCESS([201]))
+  await box.access.sync()
+  assert.strictEqual(box.access.memberMaxTtlS(), 3600 + 300)
+  const { port } = await setup(t, { access: box.access })
+  const st = async (tok) => (await get(port, '/session', { authorization: `Bearer ${tok}` })).status
+  assert.strictEqual(await st(pass(MEMBER, 3600)), 200, 'member, 1 h')
+  assert.strictEqual(await st(pass(MEMBER, 3600 + 300)), 200, 'member, 1 h + skew')
+  assert.strictEqual(await st(pass(MEMBER, 2 * 3600)), 401, 'member, 2 h')
+  assert.strictEqual(await st(pass(MEMBER, 12 * 3600)), 401, 'member, 12 h (an old platform pass)')
+  assert.strictEqual(await st(pass(OWNER, 12 * 3600)), 200, 'owner, 12 h')
+  assert.strictEqual(await st(signToken({ key: KEY, nodeId: NODE, ttlS: 12 * 3600 })), 200, 'hp1, 12 h')
+  // verifyToken itself, for the record
+  const why = (tok) => verifyToken(tok, { key: KEY, nodeId: NODE, memberMaxTtlS: 3900 }).why
+  assert.strictEqual(why(pass(MEMBER, 2 * 3600)), 'token lives too long')
+  assert.strictEqual(why(pass(OWNER, 12 * 3600)), undefined)
+})
+
+test('a 401 from /access is a rotated key: the daemon is told to pick up the new one; the list is kept', async () => {
+  const box = accessWith(ACCESS([]))
+  await box.access.sync()
+  box.answer = 401
+  await box.access.sync()
+  assert.strictEqual(box.rejected, 1)
+  assert.strictEqual(box.access.allows(MEMBER), false)
+})
+
+test('a rotated node key is read live: old passes stop, passes signed with the new key work — no restart', { timeout: 10000 }, async (t) => {
+  let key = KEY
+  const { port } = await setup(t, { getKey: () => key })
+  const old = signToken({ key: KEY, nodeId: NODE })
+  assert.strictEqual((await get(port, '/session', { authorization: `Bearer ${old}` })).status, 200)
+  key = 'node-api-key-ROTATED'
+  assert.strictEqual((await get(port, '/session', { authorization: `Bearer ${old}` })).status, 401, 'pass signed with the old key')
+  assert.strictEqual((await get(port, '/session', { authorization: `Bearer ${signToken({ key, nodeId: NODE })}` })).status, 200, 'pass signed with the new key')
+})
+
+test('key rotated and not picked up → every pass refused "machine key changed — owner must re-connect"; back once picked up', { timeout: 10000 }, async (t) => {
+  let revoked = false
+  const eng = standInEngine()
+  const enginePort = await listen(eng.server)
+  const probe = http.createServer(); const free = await listen(probe); await new Promise((r) => probe.close(r))
+  const home = makeHome({ phone: { enabled: true, url: 'https://box-phone.t.heyiris.io', port: free }, enginePort })
+  const ep = new PhoneEndpoint({ getKey: () => KEY, getNodeId: () => NODE, keyRevoked: () => revoked, home, log: () => {} })
+  ep.tick()
+  await new Promise((r) => ep.server.once('listening', r))
+  t.after(() => { ep.stop(); eng.server.closeEverything() })
+  const owner = signToken({ key: KEY, nodeId: NODE })
+  assert.strictEqual((await get(free, '/session', { authorization: `Bearer ${owner}` })).status, 200)
+  revoked = true
+  const r = await get(free, '/session', { authorization: `Bearer ${owner}` })
+  assert.strictEqual(r.status, 401)
+  assert.deepStrictEqual(JSON.parse(r.body), { error: 'machine_key_changed', message: 'machine key changed — owner must re-connect' })
+  assert.strictEqual((await upgrade(free, `/pty/abc/connect?iris_token=${owner}`)).status, 401)
+  revoked = false
+  assert.strictEqual((await get(free, '/session', { authorization: `Bearer ${owner}` })).status, 200)
 })
