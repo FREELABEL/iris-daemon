@@ -79,6 +79,10 @@ const { logDriverError } = require('./daemon/tcc-notice')
 // that carries client machines, so that gap was one command from being live.
 const { OPEN_PATHS, OPEN_PREFIXES } = require('./lib/bridge-auth-policy')
 const mailCompose = require('./lib/mail-compose')
+// On a shared IRIS machine (IRIS_DAEMON_LOCAL_UIDS, set by the image) a local caller must ALSO be
+// this process's own OS user: the agent runs as iris-agent and gets GET /health only, even on the
+// open paths and even if a bridge token ever leaked to it (#195839). A no-op everywhere else.
+app.use(require('./daemon/local-peer').guard())
 app.use(bridgeAuth({ openPaths: OPEN_PATHS, openPrefixes: OPEN_PREFIXES }))
 
 // Full paths to CLIs (avoids PATH issues in subprocess)

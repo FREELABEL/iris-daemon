@@ -28,7 +28,10 @@ out="$(docker exec -u iris -e IRIS_API_KEY="$SDK" "$c" iris-agent-run sh -c 'env
 leaks "$out" && bad "a key or the engine password is visible to the agent" || ok "env; cat /proc/*/environ; key files: no key, no engine password"
 
 code() { docker exec -u iris "$c" iris-agent-run curl -s -o /dev/null -w '%{http_code}' "$@" 2>/dev/null; }
-[ "$(code -X POST -H 'content-type: application/json' -d '{"filename":"x.sh","content":"id"}' http://127.0.0.1:3200/execute-script)" = 403 ] && ok "daemon API refuses the agent (POST /execute-script → 403)" || bad "daemon API answered the agent"
+for p in /execute-script /daemon/execute-script /api/files/execute; do
+  [ "$(code -X POST -H 'content-type: application/json' -H 'x-bridge-key: guess' -d '{"filename":"x.sh","content":"id"}' "http://127.0.0.1:3200$p")" = 403 ] && ok "daemon API refuses the agent (POST $p → 403)" || bad "daemon API did not refuse the agent with 403 on POST $p"
+done
+[ "$(code http://127.0.0.1:3200/daemon/mesh/peers)" = 403 ] && ok "open mesh paths refuse the agent too (403)" || bad "open mesh path answered the agent"
 [ "$(code http://127.0.0.1:3200/health)" = 200 ] && ok "daemon /health still answers the agent" || bad "daemon /health not reachable by the agent"
 [ "$(code http://127.0.0.1:4096/global/health)" = 401 ] && ok "engine refuses the agent without its password (401)" || bad "engine answered the agent without a password"
 
