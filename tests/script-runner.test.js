@@ -369,3 +369,9 @@ describe('stress', () => {
     assert.ok(res.duration_ms >= 0)
   })
 })
+
+it('#195866: a script refused for a missing ability says it needs Full access on this computer', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sr-ab-'))
+  const r = await runScript({ scriptsDir: dir, filename: 'ab.sh', content: 'echo \'{"error":"ability_missing","ability":"bloqs:write"}\' >&2; exit 1' })
+  assert.match(r.stderr, /needs Full access on this computer/)
+})

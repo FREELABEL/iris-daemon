@@ -156,3 +156,14 @@ test('agent isolation: image users, folders and the engine env', () => {
   assert.match(sv, /export IRIS_DAEMON_LOCAL_UIDS=self/)
   assert.match(sv, /exec "\$\{NNP\[@\]\}" node daemon\.js/)
 })
+
+// #195866 — the daemon saves a re-minted machine key, then asks for a clean engine restart.
+test('supervisor: restart-engine request → TERM the engine; run_engine restarts it with the new key', () => {
+  const sv = fs.readFileSync(path.join(__dirname, '../rootfs/supervisor.sh'), 'utf-8')
+  assert.match(sv, /echo "\$pid" > "\$ST\/engine\.pid"/)
+  assert.match(sv, /if \[ -f "\$ST\/restart-engine" \]; then\n\s+rm -f "\$ST\/restart-engine"/)
+  assert.match(sv, /kill -TERM "\$pid"/)
+  assert.match(sv, /^watch_engine_restart &$/m)
+  // and the engine reads its key from sdk/.env on every start (so the restart picks the new one up)
+  assert.match(sv, /local key; key="\$\(sed -n 's\/\^IRIS_API_KEY=\/\/p' "\$H\/\.iris\/sdk\/\.env"/)
+})

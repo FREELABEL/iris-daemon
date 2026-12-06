@@ -129,3 +129,21 @@ test('the web-app host is never used as the node API', () => {
   assert.strictEqual(nodeApiUrl('https://freelabel.net'), 'https://freelabel.net')
   assert.strictEqual(nodeApiUrl('https://local.iris.freelabel.net'), 'https://local.iris.freelabel.net')
 })
+
+test('#195866: a machine key (iris_mk_) cannot register nodes — no request, reason machine-key, a clear message', async () => {
+  const seen = []
+  const warns = []
+  const r = await healNodeKey({
+    apiUrl: 'https://freelabel.net',
+    nodeName: 'box',
+    previousKey: 'node_live_DEAD',
+    configPath: path.join(tmp(), 'config.json'),
+    account: { token: 'iris_mk_' + 'x'.repeat(40), userId: 42 },
+    fingerprint: 'f'.repeat(64),
+    fetchImpl: fakeFetch(201, {}, seen),
+    log: { log () {}, warn (m) { warns.push(m) } }
+  })
+  assert.deepStrictEqual(r, { healed: false, reason: 'machine-key' })
+  assert.strictEqual(seen.length, 0)
+  assert.match(warns.join('\n'), /owner must re-connect/)
+})
