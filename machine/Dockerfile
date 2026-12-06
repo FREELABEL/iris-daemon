@@ -53,17 +53,31 @@ ARG IRIS_VERSION=1.5.97
 ARG DESKTOP_VERSION=1.18.264
 ARG MACHINE_REVISION=dev
 # iptables is for the best-effort egress lock (works only where the platform grants NET_ADMIN).
+# Keys out of the agent's reach (#195839): the agent's commands run as iris-agent, which shares only
+# the project folders (group iris-projects) with the engine's user `iris`; both passwords locked.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl git tmux iptables procps less nano ripgrep python3 tini util-linux \
+      ca-certificates curl git tmux iptables procps less nano ripgrep python3 tini util-linux sudo \
  && rm -rf /var/lib/apt/lists/* \
  && (userdel -r node 2>/dev/null; groupdel node 2>/dev/null; true) \
- && groupadd -g 1000 iris && useradd -M -d /data/home -u 1000 -g 1000 -s /bin/bash iris
+ && groupadd -g 1000 iris && useradd -M -d /data/home -u 1000 -g 1000 -s /bin/bash iris \
+ && groupadd -g 1100 iris-projects && usermod -aG iris-projects iris \
+ && groupadd -g 1001 iris-agent \
+ && useradd -M -d /data/agent -u 1001 -g 1001 -G iris-projects -s /bin/bash iris-agent \
+ && passwd -l iris >/dev/null && passwd -l iris-agent >/dev/null
 COPY --from=cli /cli/iris /usr/local/bin/iris
 COPY --from=engine /e/iris-cli /usr/local/bin/iris-cli
 COPY --from=daemon --chown=1000:1000 /opt/iris-daemon /opt/iris-daemon
 COPY machine/rootfs/ /opt/iris-machine/
 COPY machine/kits/ /opt/iris-machine/kits/
+# sudoers: iris may run commands as iris-agent, nothing else. sudo is then the only set-uid program
+# left, so nothing else can be used to gain privileges. The agent runs git in repos iris owns; without
+# safe.directory git refuses them ("dubious ownership").
 RUN chmod 755 /opt/iris-machine/*.sh \
+ && install -m 0440 -o root -g root /opt/iris-machine/sudoers-iris-agent /etc/sudoers.d/iris-agent \
+ && visudo -cf /etc/sudoers.d/iris-agent \
+ && install -m 0755 -o root -g root /opt/iris-machine/iris-agent-run.sh /usr/local/bin/iris-agent-run \
+ && find / -xdev -type f -perm /6000 ! -path /usr/bin/sudo -exec chmod ug-s {} + \
+ && git config --system safe.directory '*' \
  && printf '{"image_revision":"%s","iris_cli":"%s","desktop_engine":"%s"}\n' \
       "$MACHINE_REVISION" "$IRIS_VERSION" "$DESKTOP_VERSION" > /opt/iris-machine/VERSION.json \
  && mkdir -p /data/home && chown 1000:1000 /data /data/home

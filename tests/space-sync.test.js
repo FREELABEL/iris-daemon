@@ -5,7 +5,7 @@ const assert = require('node:assert')
 const fs = require('fs')
 const os = require('os')
 const path = require('path')
-const { runOnce } = require('../lib/space-sync')
+const { runOnce, spaceRoot } = require('../lib/space-sync')
 
 // A stand-in `iris`: logs its argv and prints what the real `hive space sync --json` prints.
 function fakeIris ({ exitCode = 0, out } = {}) {
@@ -21,8 +21,8 @@ const body = (o) => JSON.stringify({ machine: 'n1', root: '/home/x/iris-space', 
 
 test('runs the sync for THIS node by id, so the CLI never guesses which machine it is on', async () => {
   const iris = fakeIris({ out: body({ pulled: [{ bloq_id: 722, dir: 'mia-722', ok: true, written: 3, kept: 0 }] }) })
-  const r = await runOnce({ nodeId: 'node-uuid-1', irisBin: iris.bin })
-  assert.deepStrictEqual(iris.calls(), ['hive space sync node-uuid-1 --json'])
+  const r = await runOnce({ nodeId: 'node-uuid-1', irisBin: iris.bin, root: '/home/x/iris-space' })
+  assert.deepStrictEqual(iris.calls(), ['hive space sync node-uuid-1 --dir /home/x/iris-space --json'])
   assert.strictEqual(r.ok, true)
   assert.strictEqual(r.projects, 1)
   assert.deepStrictEqual(r.removed, [])
@@ -54,4 +54,10 @@ test('does nothing before the node is registered, or without a CLI', async () =>
   assert.strictEqual((await runOnce({ nodeId: null, irisBin: iris.bin })).skipped, 'not registered yet')
   assert.strictEqual((await runOnce({ nodeId: 'n1', irisBin: null })).skipped, 'IRIS CLI not found')
   assert.deepStrictEqual(iris.calls(), [])
+})
+
+test('#195844: the folder it deletes in is pinned by the daemon — $IRIS_SPACE_HOME only when absolute', () => {
+  assert.strictEqual(spaceRoot({}, '/data/home'), '/data/home/iris-space')
+  assert.strictEqual(spaceRoot({ IRIS_SPACE_HOME: '/data/home/iris-space' }, '/h'), '/data/home/iris-space')
+  assert.strictEqual(spaceRoot({ IRIS_SPACE_HOME: 'relative/elsewhere' }, '/h'), '/h/iris-space')
 })

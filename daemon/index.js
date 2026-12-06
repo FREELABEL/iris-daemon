@@ -31,7 +31,8 @@ const { Heartbeat } = require('./heartbeat')
 const { probePermissions } = require('./permission-probe')
 const { tmuxPolicy } = require('./tmux-manager')
 const { detectTailscaleIp } = require('./tailscale-address')
-const { healNodeKey, isRejectedKey } = require('./node-key-heal')
+const { healNodeKey, pickUpNodeKey, isRejectedKey } = require('./node-key-heal')
+const { NodeAccess, SYNC_MS: ACCESS_SYNC_MS } = require('./node-access')
 const { deriveSessionStatus, sessionActivity, sessionReportFields, SESSIONS_PER_PROVIDER_LIMIT } = require('./session-status')
 const { sessionLabel } = require('./session-label')
 const { LoopLiveness } = require('./loop-liveness')
@@ -567,8 +568,20 @@ class Daemon {
     // IRIS Desktop on this machine, for the owner's iPhone app, through its own relay tunnel (#194511).
     // Off unless ~/.iris/phone.json says so; checks an hp1 token signed with the node key (read live),
     // refuses everything while "Allow access to this computer" is off, restarts its tunnel like #192752.
+    // Who may still use this machine (#195843): fetched now and every 60 s with the node key; the phone
+    // gate refuses a removed member's pass and closes what they still have open. A 401 here is a
+    // rotated node key, picked up without a restart.
+    this.access = new NodeAccess({
+      getNodeId: () => this.nodeId,
+      request: (p) => this.cloud.get(p),
+      onKeyRejected: () => this._pickUpNodeKey('access list')
+    })
+    const accessTick = () => this.access.sync().then(() => { if (this.phone) this.phone.dropRemoved() }).catch(() => {})
+    accessTick()
+    this._accessTimer = setInterval(accessTick, ACCESS_SYNC_MS)
+    if (this._accessTimer.unref) this._accessTimer.unref()
     try {
-      this.phone = new PhoneEndpoint({ getKey: () => this.config.apiKey, getNodeId: () => this.nodeId })
+      this.phone = new PhoneEndpoint({ getKey: () => this.config.apiKey, getNodeId: () => this.nodeId, access: this.access, keyRevoked: () => !!this._nodeKeyRejected })
       this.phoneTunnel = new TunnelKeepAlive({
         getApiBase: () => this.config.apiUrl,
         getKey: () => this.config.apiKey,
@@ -713,6 +726,8 @@ class Daemon {
       ...(this.inference && this.inference.report() ? { inference: this.inference.report() } : {}),
       // Whether the owner's phone can reach IRIS Desktop here, and where (#194511). Explicit when off.
       ...(this.phone ? { phone: this.phone.report() } : {}),
+      // What the phone gate enforces (#195843): whether the platform's access list has arrived.
+      ...(this.access ? { access: this.access.report() } : {}),
       // The last worktree sweep (#188702): how many, whether over the cap, why the rest were kept.
       ...(this._worktreeReport ? { worktrees: this._worktreeReport } : {}),
       // What each live session's worktree has touched (#193188): the server compares sessions
@@ -790,6 +805,7 @@ class Daemon {
     // not reveal it (it counts only what the heartbeat itself dispatched). So after each successful
     // heartbeat, when there is room, ask for our own assigned/dispatched tasks. Dedup drops doubles.
     this._lastPendingPollAt = 0
+    this.heartbeat.onAuthRejected = () => this._pickUpNodeKey('heartbeat')
     this.heartbeat.onHeartbeatOk = (result) => {
       // #188699: tasks the platform already ended (timed out, cancelled) that this node is still
       // running. Before this nothing ever told the node, so they ran to the end anyway.
@@ -1004,6 +1020,8 @@ class Daemon {
         capacity: this.resourceMonitor ? this.resourceMonitor.getCapacity() : null,
         heartbeat: this.heartbeat ? { state: this.heartbeat.state, fail_count: this.heartbeat.failCount } : null,
         running_tasks: this.executor ? this.executor.runningTasks.size : 0,
+        // #195843: set when the platform rotated this machine's key and the daemon could not re-register.
+        ...(this._nodeKeyRejected ? { node_key: { status: 'rotated', ...this._nodeKeyRejected } } : {}),
         uptime_s: Math.floor(process.uptime()),
         last_updated: new Date().toISOString()
       }
@@ -1012,6 +1030,47 @@ class Daemon {
       if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true })
       fs.writeFileSync(STATUS_FILE, JSON.stringify(status, null, 2))
     } catch { /* non-critical */ }
+  }
+
+  /**
+   * The node key was rejected while running (#195843): the platform rotated it. Adopt the new one —
+   * from ~/.iris/config.json if something already wrote it, else by re-registering with the signed-in
+   * account — everywhere it is read (cloud client, phone/inference endpoints, tunnels read it live).
+   * At most once a minute, never two at once. Never throws.
+   */
+  _pickUpNodeKey (why) {
+    if (this._keyPickup) return this._keyPickup
+    if (this._keyPickupAt && Date.now() - this._keyPickupAt < 60 * 1000) return Promise.resolve(null)
+    this._keyPickupAt = Date.now()
+    const previousKey = this.cloud.apiKey
+    this._keyPickup = pickUpNodeKey({
+      currentKey: previousKey,
+      configPath: CONFIG_FILE,
+      heal: () => healNodeKey({
+        apiUrl: this.config.apiUrl,
+        nodeName: this.nodeName,
+        previousKey,
+        configPath: CONFIG_FILE,
+        capabilities: { os: os.platform(), arch: os.arch(), cpus: os.cpus().length }
+      })
+    }).then((r) => {
+      if (!r) {
+        // Don't keep serving the old key: phone passes signed with it are refused until the owner
+        // re-connects (sign in on this machine, or `iris hive connect`); retried on every 401.
+        if (!this._nodeKeyRejected) console.error(`[daemon] MACHINE KEY CHANGED (${why}): the platform rotated this machine's key and it could not re-register (no owner sign-in here). Phone access is off until the owner re-connects: sign in to IRIS on this machine, or run: iris hive connect`)
+        this._nodeKeyRejected = { at: new Date().toISOString(), message: 'machine key changed — owner must re-connect' }
+        this._writeStatusFile()
+        return null
+      }
+      this._nodeKeyRejected = null
+      this.cloud.apiKey = r.apiKey
+      this.config.apiKey = r.apiKey
+      console.log(`[daemon] node key rejected (${why}) — picked up the new one (${r.source === 'config' ? 'from ~/.iris/config.json' : 're-registered with the signed-in account'}), no restart needed`)
+      if (this.heartbeat) this.heartbeat.ping().catch(() => {})
+      if (this.access) this.access.sync().then(() => { if (this.phone) this.phone.dropRemoved() }).catch(() => {})
+      return r
+    }).catch(() => null).finally(() => { this._keyPickup = null })
+    return this._keyPickup
   }
 
   // ─── A2A HTTP Server ─────────────────────────────────────────────
@@ -1026,6 +1085,10 @@ class Daemon {
     } else {
       const express = require('express')
       app = express()
+      // On a shared IRIS machine (IRIS_DAEMON_LOCAL_UIDS set by the image), only the daemon's own OS
+      // user may use this API: the agent's commands run as `iris-agent` and must not be able to run a
+      // script as the owner here (#195839). A no-op everywhere else.
+      app.use(require('./local-peer').guard())
       app.use(express.json({ limit: '50mb' }))
     }
 
@@ -1058,6 +1121,7 @@ class Daemon {
         node_id: this.nodeId,
         node_name: this.nodeName,
         running_tasks: this.executor.runningTasks.size,
+        ...(this._nodeKeyRejected ? { node_key: { status: 'rotated', ...this._nodeKeyRejected } } : {}),
         persistent_processes: persistentProcesses,
         ingest_buffer: this.ingestBuffer.length,
         uptime_s: Math.floor(process.uptime()),
@@ -3428,6 +3492,7 @@ LIMIT ${limit}
     if (this._inferenceTimer) clearInterval(this._inferenceTimer)
     if (this.inference) this.inference.stop()
     if (this._phoneTimer) clearInterval(this._phoneTimer)
+    if (this._accessTimer) clearInterval(this._accessTimer)
     if (this.phone) this.phone.stop()
     if (this.meshLlm) this.meshLlm.stop()
 

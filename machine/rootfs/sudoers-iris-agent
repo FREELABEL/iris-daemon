@@ -1,0 +1,6 @@
+# IRIS machine (#195839): the engine's user (iris) may run commands as the agent's user (iris-agent),
+# with no password, and nothing else. No other user may use sudo at all. The environment is reset
+# (no IRIS_API_KEY, no engine password reaches the agent), and files the agent writes are 0660/0770
+# so the shared project folders (group iris-projects) stay readable by the engine.
+Defaults:iris !lecture, !requiretty, !use_pty, !mail_badpass, !syslog, env_reset, umask=0007, umask_override
+iris ALL=(iris-agent) NOPASSWD: ALL

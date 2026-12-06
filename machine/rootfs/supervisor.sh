@@ -9,6 +9,10 @@
 #            ~/.iris/phone.json on every boot while it is on).
 #   kit      the starter kit, applied idempotently every boot until it is complete
 # Either service is restarted if it exits.
+#
+# Keys out of the agent's reach (#195839): the engine is told IRIS_AGENT_USER=iris-agent, so its shell
+# tool runs agent commands as that user (see iris-agent-run). Everything here except the engine runs
+# with no-new-privs; the engine needs its one sudo (to iris-agent, nothing else, per sudoers).
 set -uo pipefail
 umask 077
 H=$HOME
@@ -33,6 +37,25 @@ USER_ID="$(sed -n 's/^IRIS_USER_ID=//p' "$H/.iris/sdk/.env" 2>/dev/null | head -
 export NODE_NAME="$MACHINE_NAME"
 log "IRIS machine \"$MACHINE_NAME\" starting ($(cat "$M/VERSION.json" 2>/dev/null))"
 
+NNP=(setpriv --no-new-privs)
+# The daemon serves its local API to this user only, and syncs the shared space into the shared folder.
+export IRIS_DAEMON_LOCAL_UIDS=self IRIS_SPACE_HOME="$H/iris-space"
+
+# Can the engine run commands as iris-agent, and is that user really cut off from the keys? Checked
+# once per boot, recorded in ~/.iris/machine/agent-isolation.json. If not, the engine runs as before
+# (agent commands as iris) and the log says so loudly: a platform that forbids sudo (container-wide
+# no-new-privs) must not leave a customer with a machine whose engine never starts.
+AGENT_USER=""
+if id iris-agent >/dev/null 2>&1 && \
+   /usr/local/bin/iris-agent-run /bin/sh -c 'test "$(id -un)" = iris-agent && test -z "${IRIS_API_KEY:-}${OPENCODE_SERVER_PASSWORD:-}" && ! cat "$0/.iris/sdk/.env" >/dev/null 2>&1 && ! ls "$0" >/dev/null 2>&1 && test -w "$0/projects"' "$H" >/dev/null 2>&1; then
+  AGENT_USER=iris-agent
+  printf '{"agent_user":"iris-agent","isolated":true,"checked_at":"%s"}\n' "$(date -u +%FT%TZ)" > "$ST/agent-isolation.json"
+  log "agent isolation: on (agent commands run as iris-agent)"
+else
+  printf '{"agent_user":null,"isolated":false,"checked_at":"%s"}\n' "$(date -u +%FT%TZ)" > "$ST/agent-isolation.json"
+  log "WARNING: agent isolation OFF — cannot run commands as iris-agent here (sudo blocked?). The agent's shell runs as iris and can read the machine's keys."
+fi
+
 sdk_ready() { grep -q '^IRIS_API_KEY=.' "$H/.iris/sdk/.env" 2>/dev/null; }
 
 run_engine() {
@@ -41,7 +64,10 @@ run_engine() {
     local pw; pw="$(head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n')"
     local key; key="$(sed -n 's/^IRIS_API_KEY=//p' "$H/.iris/sdk/.env" | head -1)"
     # Secrets go through the environment of this one child (exported builtins), never argv.
-    ( cd "$H/projects" && export IRIS_API_KEY="$key" OPENCODE_CLIENT=desktop \
+    # umask 007: what the engine writes in the shared project folders stays readable by iris-agent;
+    # its own data lives under ~/.iris (0700), so that changes nothing for the keys.
+    ( cd "$H/projects" && umask 007 && export IRIS_API_KEY="$key" OPENCODE_CLIENT=desktop \
+        ${AGENT_USER:+IRIS_AGENT_USER="$AGENT_USER" IRIS_AGENT_RUN=/usr/local/bin/iris-agent-run} \
         OPENCODE_SERVER_USERNAME=opencode OPENCODE_SERVER_PASSWORD="$pw" \
         OPENCODE_SERVER_ALLOWED_HOSTS="127.0.0.1:${ENGINE_PORT},localhost:${ENGINE_PORT}" && \
       exec iris-cli serve --hostname 127.0.0.1 --port "$ENGINE_PORT" ) >>"$H/.iris/logs/engine.log" 2>&1 &
@@ -63,7 +89,7 @@ run_daemon() {
     if ! sdk_ready; then log "daemon: waiting for sign-in (boot env)"; sleep 30; continue; fi
     # The daemon reads node_api_key, api_url and pusher_* from ~/.iris/config.json itself, so
     # the node key is in neither its argv nor its environment.
-    ( cd "$H/.iris/bridge" && export DAEMON_DATA_DIR="$H/.iris/data" && exec node daemon.js ) \
+    ( cd "$H/.iris/bridge" && umask 007 && export DAEMON_DATA_DIR="$H/.iris/data" && exec "${NNP[@]}" node daemon.js ) \
       >>"$H/.iris/logs/daemon.log" 2>&1 &
     local pid=$!
     log "daemon started (pid $pid)"
@@ -83,7 +109,7 @@ first_boot_phone() {
   local tries=0 name="${MACHINE_NAME}-phone"
   while true; do
     if sdk_ready && daemon_up; then
-      if iris hive phone on --yes --name "$name" >>"$H/.iris/logs/machine.log" 2>&1; then
+      if "${NNP[@]}" iris hive phone on --yes --name "$name" >>"$H/.iris/logs/machine.log" 2>&1; then
         date -u +%FT%TZ > "$ST/phone-initialized"; log "phone: on (tunnel $name)"; return 0
       fi
       tries=$((tries + 1)); log "phone: turning on failed (try $tries, see ~/.iris/logs/machine.log)"
@@ -97,7 +123,7 @@ apply_kit() {
   local n=0
   while [ "$n" -lt 6 ]; do
     if sdk_ready; then
-      node "$M/kit-apply.js" >>"$H/.iris/logs/machine.log" 2>&1; local rc=$?
+      ( umask 007 && exec "${NNP[@]}" node "$M/kit-apply.js" ) >>"$H/.iris/logs/machine.log" 2>&1; local rc=$?
       tail -1 "$H/.iris/logs/machine.log" | sed 's/^/[machine] /'
       [ "$rc" -eq 0 ] && return 0
       [ "$rc" -eq 1 ] && return 1

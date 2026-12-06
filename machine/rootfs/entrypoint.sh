@@ -15,24 +15,49 @@ log() { echo "[entrypoint $(date -u +%FT%TZ)] $*"; }
 # home is not ours yet (first boot, or a volume restored as root), so a big volume boots fast.
 mkdir -p "$H"
 chown 1000:1000 /data "$H" 2>/dev/null || log "WARNING: cannot chown /data (read-only volume?)"
+SHARED_MARK=/data/.iris-shared-projects-v1
 if [ "$(stat -c %u "$H/.iris" 2>/dev/null || echo 1000)" != "1000" ]; then
   log "fixing ownership of $H (first boot on this volume)"
   chown -R 1000:1000 "$H"
+  rm -f "$SHARED_MARK"   # the project folders lost their shared group just now
 fi
-chmod 700 "$H"
 
-# How to become `iris` with no capabilities. Platforms that refuse the bounding-set change (no
-# CAP_SETPCAP) get the plain uid/gid drop; as uid 1000 with no file caps it holds none anyway.
-if setpriv --reuid=1000 --regid=1000 --init-groups --inh-caps=-all --bounding-set=-all --no-new-privs true 2>/dev/null; then
-  DROP=(setpriv --reuid=1000 --regid=1000 --init-groups --inh-caps=-all --bounding-set=-all --no-new-privs)
+# Keys out of the agent's reach (#195839). The agent's commands run as `iris-agent` (uid 1001):
+#   $H           0711 iris        — iris-agent may pass through to the project folders, not list it
+#   $H/.iris     0700 iris        — sign-in, node key, engine password: iris only (files 0600)
+#   $H/projects, $H/iris-space  2770 iris:iris-projects — shared, read/write for both, setgid
+#   /data/agent  0700 iris-agent  — the agent's own home
+chmod 711 "$H"
+[ -d "$H/.iris" ] && chmod 700 "$H/.iris"
+mkdir -p /data/agent && chown 1001:1001 /data/agent && chmod 700 /data/agent
+for d in "$H/projects" "$H/iris-space"; do
+  mkdir -p "$d" && chown 1000:1100 "$d" && chmod 2770 "$d"
+done
+# A volume from before #195839 (or just re-owned above): share what is already in them, once.
+if [ ! -f "$SHARED_MARK" ]; then
+  log "sharing the project folders with the agent's user (once per volume)"
+  for d in "$H/projects" "$H/iris-space"; do
+    chgrp -R 1100 "$d" && chmod -R g+rwX "$d" && find "$d" -type d -exec chmod g+s {} +
+  done
+  touch "$SHARED_MARK"
+fi
+
+# How to become `iris` with no capabilities. The bounding set keeps only what sudo needs to switch
+# to iris-agent (setuid, setgid, audit_write): iris holds no capability itself, and sudoers lets it
+# become iris-agent and nothing else. No `--no-new-privs` here, because it is inherited and would stop
+# that one sudo: the supervisor applies no-new-privs to everything it starts except the engine.
+# Platforms that refuse the bounding-set change (no CAP_SETPCAP) get the plain uid/gid drop.
+if setpriv --reuid=1000 --regid=1000 --init-groups --inh-caps=-all --bounding-set=-all,+setuid,+setgid,+audit_write true 2>/dev/null; then
+  DROP=(setpriv --reuid=1000 --regid=1000 --init-groups --inh-caps=-all --bounding-set=-all,+setuid,+setgid,+audit_write)
 else
   log "note: cannot drop the capability bounding set here; dropping uid/gid only"
-  DROP=(setpriv --reuid=1000 --regid=1000 --init-groups --no-new-privs)
+  DROP=(setpriv --reuid=1000 --regid=1000 --init-groups)
 fi
+NNP=(setpriv --no-new-privs)
 
 # 2. Credentials from the boot env (see README: the env contract). Written by iris, as iris,
 # so the files are iris-owned 0600 from the first byte. configure.js never prints a value.
-"${DROP[@]}" env HOME="$H" /usr/local/bin/node "$M/configure.js"
+"${DROP[@]}" "${NNP[@]}" env HOME="$H" /usr/local/bin/node "$M/configure.js"
 
 # 3. Egress: public internet only, nothing on the host's private networks. Container-local; needs
 # NET_ADMIN, which Railway (and most PaaS) do not grant: there the provider's per-project

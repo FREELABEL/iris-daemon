@@ -57,6 +57,10 @@ const DEFAULTS = { enabled: false, port: 3291, url: null }
 const APP_ORIGINS = new Set(['tauri://localhost', 'http://tauri.localhost', 'https://tauri.localhost'])
 const HOP = new Set(['connection', 'keep-alive', 'proxy-authorization', 'proxy-connection', 'te', 'trailer', 'transfer-encoding', 'upgrade', 'host', 'authorization'])
 const HEALTH = '/__iris/healthz'
+const NOT_A_MEMBER = { error: 'no longer a member' }
+const KEY_CHANGED = { error: 'machine_key_changed', message: 'machine key changed — owner must re-connect' }
+// Until node-access.js has an answer from the platform: everyone with a valid pass, as before.
+const OPEN_ACCESS = { allows: () => true, memberMaxTtlS: () => null }
 const OFF = { error: 'remote_access_off', message: 'Remote access to this computer is off (IRIS Desktop → Settings → Hive → "Allow access to this computer").' }
 
 const settingsFile = (home = os.homedir()) => path.join(home, '.iris', 'phone.json')
@@ -142,10 +146,10 @@ function decodeViewer (seg) {
 
 /**
  * Check a token. Returns {ok:true, exp, viewer, who} or {ok:false, why}. Never throws. Reusable:
- * no nonce book. `viewer` is the hp2 segment exactly as signed (null for hp1, i.e. the owner);
+ * no nonce book. `memberMaxTtlS` (from node-access.js) caps a non-owner viewer's pass. `viewer` is the hp2 segment exactly as signed (null for hp1, i.e. the owner);
  * `who` is it decoded.
  */
-function verifyToken (token, { key, nodeId, now = Date.now() }) {
+function verifyToken (token, { key, nodeId, now = Date.now(), memberMaxTtlS = null }) {
   if (!key || !nodeId) return { ok: false, why: 'this node has no identity yet' }
   const parts = String(token || '').split('.')
   const v2 = parts.length === 6 && parts[0] === PREFIX2
@@ -165,6 +169,10 @@ function verifyToken (token, { key, nodeId, now = Date.now() }) {
   if (!v2) return { ok: true, exp, viewer: null, who: null }
   const who = decodeViewer(viewer)
   if (!who) return { ok: false, why: 'bad viewer' }
+  // #195843: a member's pass lives 1 h (the platform's member_pass_ttl_s), so a removal the daemon
+  // cannot see (platform unreachable) still ends within the hour. Applied once the platform has said
+  // so (memberMaxTtlS set); an older platform's 12 h member passes keep working as before.
+  if (memberMaxTtlS && who.role !== 'owner' && exp > nowS + memberMaxTtlS) return { ok: false, why: 'token lives too long' }
   return { ok: true, exp, viewer, who }
 }
 
@@ -240,19 +248,48 @@ function forwardHeaders (headers, engine, port, viewer = null) {
 /**
  * Handlers for requests and upgrades, with everything they depend on injected so tests drive them
  * with a stand-in engine and no daemon: getKey/getNodeId (live identity), settings() (the switch),
- * allowed() ("Allow access to this computer"), engine() (Desktop's {base, authorization} or null).
+ * allowed() ("Allow access to this computer"), engine() (Desktop's {base, authorization} or null),
+ * access (node-access.js: who the platform says may still use this machine, #195843).
  */
-function createHandlers ({ getKey, getNodeId, settings, allowed, engine, now = () => Date.now(), log = () => {} }) {
+function createHandlers ({ getKey, getNodeId, settings, allowed, engine, access = OPEN_ACCESS, keyRevoked = () => false, now = () => Date.now(), log = () => {} }) {
+  // Connections opened with an hp2 pass, by viewer id, so a removed member's open event streams and
+  // terminals can be closed (dropRemoved) — not just their next request refused.
+  const open = new Map()
+  function track (id, sock) {
+    if (!sock || sock.destroyed) return
+    let set = open.get(id)
+    if (!set) { set = new Set(); open.set(id, set) }
+    if (set.has(sock)) return
+    set.add(sock)
+    sock.once('close', () => { set.delete(sock); if (!set.size && open.get(id) === set) open.delete(id) })
+  }
+
+  /** Close every open connection of a viewer the platform no longer lists. Returns how many. */
+  function dropRemoved () {
+    let n = 0
+    for (const [id, set] of open) {
+      if (access.allows({ id })) continue
+      for (const sock of set) { sock.destroy(); n++ }
+      open.delete(id)
+    }
+    return n
+  }
+
   /** Shared gate for requests and upgrades: {status, body} to refuse, or {engine, port, url}. */
   function gate (req) {
     if (!allowed()) return { status: 403, body: OFF }
     if (!settings().enabled) return { status: 503, body: { error: 'phone_not_enabled' } }
+    // The platform rotated the node key and the daemon could not pick up the new one (#195843): the old
+    // key is dead, so no pass signed with it is honoured, whatever its expiry says.
+    if (keyRevoked()) return { status: 401, body: KEY_CHANGED }
     const { token, url } = extractToken(req.headers, req.url)
-    const v = verifyToken(token, { key: getKey(), nodeId: getNodeId(), now: now() })
+    const v = verifyToken(token, { key: getKey(), nodeId: getNodeId(), now: now(), memberMaxTtlS: access.memberMaxTtlS() })
     if (!v.ok) { log(`refused: ${v.why}`); return { status: 401, body: { error: 'unauthorized', message: v.why } } }
+    // A valid signature is not enough once the owner has removed this person (#195843).
+    if (v.who && !access.allows(v.who)) { log(`refused: viewer ${v.who.id} is no longer a member`); return { status: 403, body: NOT_A_MEMBER } }
     const e = engine()
     if (!e) return { status: 503, body: { error: 'desktop_not_running' } }
-    return { engine: e, port: Number(e.base.split(':').pop()), url, viewer: v.viewer }
+    return { engine: e, port: Number(e.base.split(':').pop()), url, viewer: v.viewer, who: v.who }
   }
 
   function request (req, res) {
@@ -273,6 +310,7 @@ function createHandlers ({ getKey, getNodeId, settings, allowed, engine, now = (
 
     const g = gate(req)
     if (g.status) return send(res, g.status, g.body, origin)
+    if (g.who) track(g.who.id, req.socket)
 
     const up = http.request({ host: '127.0.0.1', port: g.port, method: req.method, path: g.url, headers: forwardHeaders(req.headers, g.engine, g.port, g.viewer) })
     up.on('response', (ur) => {
@@ -297,6 +335,7 @@ function createHandlers ({ getKey, getNodeId, settings, allowed, engine, now = (
     socket.on('error', () => {})
     const g = gate(req)
     if (g.status) return refuseSocket(socket, g.status, g.body)
+    if (g.who) track(g.who.id, socket)
     const headers = forwardHeaders(req.headers, g.engine, g.port, g.viewer)
     headers.connection = 'Upgrade'
     headers.upgrade = req.headers.upgrade
@@ -316,7 +355,7 @@ function createHandlers ({ getKey, getNodeId, settings, allowed, engine, now = (
     up.on('close', () => socket.destroy())
   }
 
-  return { request, upgrade }
+  return { request, upgrade, dropRemoved }
 }
 
 /** Desktop's engine as published now, or null. Read on every call: the password changes per launch. */
@@ -324,7 +363,7 @@ const liveDesktopEngine = (home) => desktopEngines(home || os.homedir())[0] || n
 
 /** The server, started and stopped as the owner's switch changes. `tick()` never throws. */
 class PhoneEndpoint {
-  constructor ({ getKey, getNodeId, home = os.homedir(), now = () => Date.now(), log = (m) => console.log(`[phone] ${m}`) }) {
+  constructor ({ getKey, getNodeId, access, keyRevoked, home = os.homedir(), now = () => Date.now(), log = (m) => console.log(`[phone] ${m}`) }) {
     Object.assign(this, { home, now, log })
     this.server = null
     this.port = null
@@ -335,6 +374,8 @@ class PhoneEndpoint {
       settings: () => readSettings(home),
       allowed: () => remoteAccessAllowed(remoteAccessFile(home)),
       engine: () => liveDesktopEngine(home),
+      access: access || OPEN_ACCESS,
+      keyRevoked: keyRevoked || (() => false),
       now,
       log
     })
@@ -351,6 +392,7 @@ class PhoneEndpoint {
         this.log(`remote access turned off — closing ${this.sockets.size} open connection(s)`)
         this.dropConnections()
       }
+      this.dropRemoved()
     } catch (err) {
       this.log(`tick failed: ${err.message}`)
     }
@@ -378,6 +420,15 @@ class PhoneEndpoint {
     this.dropConnections()
     this.server = null
     this.log('stopped')
+  }
+
+  /** Close what a viewer the platform no longer lists still has open (#195843). Never throws. */
+  dropRemoved () {
+    try {
+      const n = this.handlers.dropRemoved()
+      if (n) this.log(`closed ${n} connection(s) of someone who is no longer a member`)
+      return n
+    } catch (err) { this.log(`dropRemoved failed: ${err.message}`); return 0 }
   }
 
   dropConnections () {
@@ -410,4 +461,4 @@ class PhoneEndpoint {
   }
 }
 
-module.exports = { PhoneEndpoint, liveUrls, createHandlers, verifyToken, signToken, signToken2, decodeViewer, forwardHeaders, extractToken, readSettings, settingsFile, MAX_TTL_S, APP_ORIGINS, HEALTH }
+module.exports = { PhoneEndpoint, liveUrls, createHandlers, verifyToken, signToken, signToken2, decodeViewer, forwardHeaders, extractToken, readSettings, settingsFile, MAX_TTL_S, APP_ORIGINS, HEALTH, NOT_A_MEMBER, KEY_CHANGED }

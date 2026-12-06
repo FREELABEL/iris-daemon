@@ -128,5 +128,31 @@ test('kit: none installs nothing; a bad kit name is refused', () => {
 })
 
 test('shell scripts parse', () => {
-  for (const f of ['entrypoint.sh', 'supervisor.sh']) execFileSync('bash', ['-n', path.join(__dirname, '../rootfs', f)])
+  for (const f of ['entrypoint.sh', 'supervisor.sh', 'iris-agent-run.sh']) execFileSync('bash', ['-n', path.join(__dirname, '../rootfs', f)])
+  execFileSync('bash', ['-n', path.join(__dirname, 'agent-isolation.sh')])
+})
+
+// #195839 — keys out of the agent's reach. The image half, checked as text (the full check runs
+// against a built container: machine/test/agent-isolation.sh).
+test('agent isolation: sudoers lets iris become iris-agent and nothing else', () => {
+  const rules = fs.readFileSync(path.join(__dirname, '../rootfs/sudoers-iris-agent'), 'utf-8').split('\n').filter((l) => l.trim() && !l.startsWith('#'))
+  assert.deepStrictEqual(rules.filter((l) => !l.startsWith('Defaults')), ['iris ALL=(iris-agent) NOPASSWD: ALL'])
+  assert.match(rules.join('\n'), /env_reset/)
+  const run = fs.readFileSync(path.join(__dirname, '../rootfs/iris-agent-run.sh'), 'utf-8')
+  assert.match(run, /exec sudo -n -u iris-agent -H -- \/usr\/bin\/setpriv --no-new-privs -- "\$@"/)
+})
+
+test('agent isolation: image users, folders and the engine env', () => {
+  const df = fs.readFileSync(path.join(__dirname, '../Dockerfile'), 'utf-8')
+  assert.match(df, /useradd -M -d \/data\/agent -u 1001 -g 1001 -G iris-projects -s \/bin\/bash iris-agent/)
+  assert.match(df, /find \/ -xdev -type f -perm \/6000 ! -path \/usr\/bin\/sudo -exec chmod ug-s/)
+  const ep = fs.readFileSync(path.join(__dirname, '../rootfs/entrypoint.sh'), 'utf-8')
+  assert.match(ep, /chmod 711 "\$H"/)
+  assert.match(ep, /chmod 700 "\$H\/\.iris"/)
+  assert.match(ep, /chown 1000:1100 "\$d" && chmod 2770 "\$d"/)
+  assert.doesNotMatch(ep.split('\n').filter((l) => l.startsWith('  DROP=')).join('\n'), /no-new-privs/, 'no-new-privs is inherited: it would block the engine\'s sudo')
+  const sv = fs.readFileSync(path.join(__dirname, '../rootfs/supervisor.sh'), 'utf-8')
+  assert.match(sv, /IRIS_AGENT_USER="\$AGENT_USER" IRIS_AGENT_RUN=\/usr\/local\/bin\/iris-agent-run/)
+  assert.match(sv, /export IRIS_DAEMON_LOCAL_UIDS=self/)
+  assert.match(sv, /exec "\$\{NNP\[@\]\}" node daemon\.js/)
 })
