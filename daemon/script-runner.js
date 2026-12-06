@@ -86,6 +86,13 @@ class TailBuffer {
   }
 }
 
+/** #195866: a refusal for a missing ability (the machine's limited key) says so in plain words, on stderr. */
+function withHint (stderr, stdout) {
+  const { abilityHint } = require('../lib/machine-key')
+  const hint = abilityHint(stderr) || abilityHint(stdout)
+  return hint ? (stderr ? `${stderr}\n${hint}\n` : `${hint}\n`) : stderr
+}
+
 function clampTimeout (ms) {
   const n = Number(ms)
   if (!Number.isFinite(n) || n <= 0) return DEFAULT_TIMEOUT_MS
@@ -205,7 +212,7 @@ function runScript (opts) {
         exit_code: code,
         signal: signal || null,
         stdout: out.render(),
-        stderr: errb.render(),
+        stderr: withHint(errb.render(), out.render()),
         stdout_truncated: out.truncated,
         stderr_truncated: errb.truncated,
         duration_ms: Date.now() - startTime,

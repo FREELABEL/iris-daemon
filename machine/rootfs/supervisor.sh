@@ -72,6 +72,7 @@ run_engine() {
         OPENCODE_SERVER_ALLOWED_HOSTS="127.0.0.1:${ENGINE_PORT},localhost:${ENGINE_PORT}" && \
       exec iris-cli serve --hostname 127.0.0.1 --port "$ENGINE_PORT" ) >>"$H/.iris/logs/engine.log" 2>&1 &
     local pid=$!
+    echo "$pid" > "$ST/engine.pid"
     # What IRIS Desktop publishes for local clients (engine_auth.rs): 0600, written atomically.
     printf '{"version":1,"port":%s,"username":"opencode","password":"%s","pid":%s,"data_home":"%s"}\n' \
       "$ENGINE_PORT" "$pw" "$pid" "$XDG_DATA_HOME" > "$H/.iris/desktop-engine.json.tmp"
@@ -79,7 +80,25 @@ run_engine() {
     unset pw key
     log "engine started (pid $pid, 127.0.0.1:${ENGINE_PORT})"
     wait "$pid"; log "engine exited ($?), restarting in 5 s"
-    rm -f "$H/.iris/desktop-engine.json"
+    rm -f "$H/.iris/desktop-engine.json" "$ST/engine.pid"
+    sleep 5
+  done
+}
+
+# A clean engine restart on request (#195866): the daemon writes ~/.iris/machine/restart-engine after
+# it saved a new machine key to ~/.iris/sdk/.env; the engine reads its key only at start. TERM, and
+# run_engine's loop starts it again with the new key (and a new password, as on every start).
+watch_engine_restart() {
+  while true; do
+    if [ -f "$ST/restart-engine" ]; then
+      rm -f "$ST/restart-engine"
+      local pid; pid="$(cat "$ST/engine.pid" 2>/dev/null)"
+      if [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null; then
+        log "engine: restarting for a new machine key (asked by the daemon)"
+      else
+        log "engine: restart asked, but no engine is running; it starts with the new key"
+      fi
+    fi
     sleep 5
   done
 }
@@ -134,6 +153,7 @@ apply_kit() {
 
 trap 'kill 0' TERM INT
 run_engine &
+watch_engine_restart &
 run_daemon &
 ( first_boot_phone; apply_kit ) &
 # Trim the logs so the volume does not grow without bound.

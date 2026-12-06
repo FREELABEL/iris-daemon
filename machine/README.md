@@ -141,6 +141,23 @@ Two OS users. `iris` (uid 1000) runs the engine, the daemon and holds every key.
   agent the way the engine runs it (`env; cat /proc/*/environ`, the key files, the daemon API, sudo) and
   fails if any key or the engine password is visible.
 
+## The machine's own key (#195866)
+
+`IRIS_API_KEY` on a shared machine is its own limited key (`iris_mk_…`, abilities set by the owner,
+or Full access), not the owner's sign-in. When the platform re-mints it (a node-key rotation, or the
+owner revoking it: the old one answers 401 `invalid_machine_key`), the daemon collects the new one
+once with its node key (`POST /api/v6/nodes/{id}/access/key/claim`), writes it to `~/.iris/sdk/.env`
+(0600, atomic) and writes `~/.iris/machine/restart-engine`; the supervisor then restarts the engine
+(TERM, then the usual restart with the new key). It asks at start, after a node-key rotation, and
+whenever a script or the space sync reports `invalid_machine_key`, at most once a minute. 404 (nothing
+waiting, or an older platform) changes nothing. A script refused for a missing ability gets
+`[IRIS] This needs Full access on this computer …` in its output. A machine key cannot re-register a
+node: after a node-key rotation without an owner sign-in on the machine, the daemon reports
+"machine key changed — owner must re-connect".
+
+Note: `configure.js` still lets the boot env win, so a redeploy with an old `IRIS_API_KEY` in the
+provider's variables writes that key back; the platform should update the variable when it re-mints.
+
 ## Restarts
 
 `tini` is PID 1 (reaps zombies, forwards SIGTERM). `supervisor.sh` restarts the engine (5 s) or

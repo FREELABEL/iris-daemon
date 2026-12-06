@@ -85,6 +85,12 @@ async function healNodeKey ({
   mergeConfig = require('../lib/config-merge').mergeConfig,
   log = console
 }) {
+  // #195866: a shared machine's sign-in may be its own limited key (iris_mk_), which cannot register
+  // nodes. Re-registering needs the OWNER's sign-in; without it, say so instead of a doomed request.
+  if (account && typeof account.token === 'string' && account.token.startsWith('iris_mk_')) {
+    log.warn('[daemon] Node key rejected (401). This computer runs on its own limited machine key, which cannot re-register it — the owner must re-connect it (sign in to IRIS on this computer, or run: iris hive connect).')
+    return { healed: false, reason: 'machine-key' }
+  }
   if (!account) {
     log.warn('[daemon] Node key rejected (401) and this machine is not signed in. Sign in (the IRIS app, or: iris auth login) — the daemon will repair itself on its next retry.')
     return { healed: false, reason: 'not-signed-in' }

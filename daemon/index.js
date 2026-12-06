@@ -33,6 +33,7 @@ const { tmuxPolicy } = require('./tmux-manager')
 const { detectTailscaleIp } = require('./tailscale-address')
 const { healNodeKey, pickUpNodeKey, isRejectedKey } = require('./node-key-heal')
 const { NodeAccess, SYNC_MS: ACCESS_SYNC_MS } = require('./node-access')
+const { MachineKeyClaimer, mentionsInvalidMachineKey } = require('../lib/machine-key')
 const { deriveSessionStatus, sessionActivity, sessionReportFields, SESSIONS_PER_PROVIDER_LIMIT } = require('./session-status')
 const { sessionLabel } = require('./session-label')
 const { LoopLiveness } = require('./loop-liveness')
@@ -326,6 +327,7 @@ class Daemon {
             const err = r.error || r.skipped || null
             // Say a failure once, not every two minutes; say it again when it changes.
             if (err && err !== lastError) console.warn(`[space-sync] ${err}`)
+            if (mentionsInvalidMachineKey(err) && this.machineKey) this.machineKey.claim('the space sync was refused').catch(() => {})
             lastError = err
             if (r.removed && r.removed.length) console.log(`[space-sync] took off project(s) ${r.removed.join(', ')}: no longer on this machine`)
             if (r.failed && r.failed.length) console.warn(`[space-sync] could not pull project(s) ${r.failed.join(', ')}`)
@@ -576,6 +578,15 @@ class Daemon {
       request: (p) => this.cloud.get(p),
       onKeyRejected: () => this._pickUpNodeKey('access list')
     })
+    // The machine's own limited key (#195866): collect a re-minted one with the node key — now (a
+    // rotation may have happened while the daemon was down), after a node-key rotation is picked up,
+    // and whenever a script or the space sync reports invalid_machine_key. Only on an IRIS machine.
+    this.machineKey = new MachineKeyClaimer({
+      getNodeId: () => this.nodeId,
+      request: (p) => this.cloud.post(p, {})
+    })
+    this.cloud.onInvalidMachineKey = () => { this.machineKey.claim('the machine key was refused').catch(() => {}) }
+    this.machineKey.claim('start').catch(() => {})
     const accessTick = () => this.access.sync().then(() => { if (this.phone) this.phone.dropRemoved() }).catch(() => {})
     accessTick()
     this._accessTimer = setInterval(accessTick, ACCESS_SYNC_MS)
@@ -1068,6 +1079,8 @@ class Daemon {
       console.log(`[daemon] node key rejected (${why}) — picked up the new one (${r.source === 'config' ? 'from ~/.iris/config.json' : 're-registered with the signed-in account'}), no restart needed`)
       if (this.heartbeat) this.heartbeat.ping().catch(() => {})
       if (this.access) this.access.sync().then(() => { if (this.phone) this.phone.dropRemoved() }).catch(() => {})
+      // A rotation re-mints the machine's own key too (#195866): collect it with the new node key.
+      if (this.machineKey) { this.machineKey.lastAt = null; this.machineKey.claim('node key rotated').catch(() => {}) }
       return r
     }).catch(() => null).finally(() => { this._keyPickup = null })
     return this._keyPickup

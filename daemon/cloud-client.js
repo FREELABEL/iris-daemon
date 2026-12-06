@@ -292,6 +292,15 @@ class CloudClient {
    * Submit final task result.
    */
   async submitResult (taskId, result) {
+    // #195866: on a shared machine scripts run on its limited key. A refusal for a missing ability
+    // reads as "needs Full access on this computer"; a revoked/replaced key tells the daemon to
+    // collect the new one.
+    const mk = require('../lib/machine-key')
+    result = mk.withAbilityHint(result)
+    if (result && typeof this.onInvalidMachineKey === 'function' &&
+        [result.output, result.error].some(mk.mentionsInvalidMachineKey)) {
+      try { this.onInvalidMachineKey() } catch { /* never breaks a task */ }
+    }
     try {
       return await this.post(`/api/v6/node-agent/tasks/${taskId}/result`, result)
     } finally {
