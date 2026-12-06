@@ -25,11 +25,11 @@ RUN test -f daemon.js && test -f daemon/phone-endpoint.js && node --check daemon
 # ── the IRIS CLI release binary, checksum-verified ──
 FROM ${NODE_IMAGE} AS cli
 ARG TARGETARCH
-ARG IRIS_VERSION=1.5.80
+ARG IRIS_VERSION=1.5.97
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
 WORKDIR /cli
 RUN arch="$( [ "${TARGETARCH:-amd64}" = "arm64" ] && echo arm64 || echo x64 )" \
- && base="https://github.com/FREELABEL/iris-opencode/releases/download/v${IRIS_VERSION}" \
+ && base="https://heyiris.io/releases/download/v${IRIS_VERSION}" \
  && curl -fsSL "$base/iris-linux-${arch}.tar.gz" -o iris.tgz \
  && curl -fsSL "$base/iris-linux-${arch}.tar.gz.sha256" -o iris.sha \
  && echo "$(awk '{print $1}' iris.sha)  iris.tgz" | sha256sum -c - \
@@ -39,18 +39,18 @@ RUN arch="$( [ "${TARGETARCH:-amd64}" = "arm64" ] && echo arm64 || echo x64 )" \
 # The CLI's own `iris serve` is a different (v2 web) server: it answers /global/health with HTML.
 FROM ${NODE_IMAGE} AS engine
 ARG TARGETARCH
-ARG DESKTOP_VERSION=1.18.238
+ARG DESKTOP_VERSION=1.18.264
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
 WORKDIR /e
 RUN arch="$( [ "${TARGETARCH:-amd64}" = "arm64" ] && echo arm64 || echo x64 )" \
- && curl -fsSL "https://github.com/FREELABEL/iris-opencode/releases/download/desktop-v${DESKTOP_VERSION}/IRIS-tauri-linux-${arch}.deb" -o iris.deb \
+ && curl -fsSL "https://heyiris.io/releases/download/desktop-v${DESKTOP_VERSION}/IRIS-tauri-linux-${arch}.deb" -o iris.deb \
  && dpkg-deb -x iris.deb x && install -m 755 x/usr/bin/iris-cli /e/iris-cli && rm -rf x iris.deb \
  && ./iris-cli --version
 
 # ── the machine ──
 FROM ${NODE_IMAGE}
-ARG IRIS_VERSION=1.5.80
-ARG DESKTOP_VERSION=1.18.238
+ARG IRIS_VERSION=1.5.97
+ARG DESKTOP_VERSION=1.18.264
 ARG MACHINE_REVISION=dev
 # iptables is for the best-effort egress lock (works only where the platform grants NET_ADMIN).
 RUN apt-get update && apt-get install -y --no-install-recommends \
