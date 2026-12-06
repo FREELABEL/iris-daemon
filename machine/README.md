@@ -9,8 +9,8 @@ provider such as Railway: the same three parts, configured from env instead of b
 | Part | What | Where |
 |---|---|---|
 | Daemon | this repo (the commit the image is built from) | Hive node, phone endpoint `127.0.0.1:3291`, relay tunnel |
-| Engine | `iris-cli serve` from the IRIS Desktop Linux .deb (`DESKTOP_VERSION`, default 1.18.238) | `127.0.0.1:4096`, password in `~/.iris/desktop-engine.json` (0600) |
-| CLI | IRIS CLI release (`IRIS_VERSION`, default 1.5.80), checksum-verified | `iris`, signed in as the customer |
+| Engine | `iris-cli serve` from the IRIS Desktop Linux .deb (`DESKTOP_VERSION`, default 1.18.264) | `127.0.0.1:4096`, password in `~/.iris/desktop-engine.json` (0600) |
+| CLI | IRIS CLI release (`IRIS_VERSION`, default 1.5.97), checksum-verified | `iris`, signed in as the customer |
 
 The CLI's own `iris serve` is the wrong server for this (it answers `/global/health` with HTML);
 the engine has to be the Desktop sidecar.
