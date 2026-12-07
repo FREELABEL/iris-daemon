@@ -453,6 +453,61 @@ function _resetCampaignConfigCache () {
  * opts.fresh           — skip the 5-minute memo (every send)
  * opts.requireDatabase — no som-config.js fallback: answer { source: 'unavailable', error } instead
  */
+// ── #195924: a som task runs ONE named campaign, and only while its switch is on ──
+// On 2026-12-07 six daily workflow schedules (SaddlePass, CatoDrive, Ayala, Pathways…) dispatched
+// `som` tasks whose prompt was a workflow description ("Guides new barn owners…"). The first word
+// ("Guides") matched no campaign, the executor only logged that, passed BOARD_ID='' to the spec,
+// and the spec's own defaults turned that into board 38 / "AI Course | V3" / @heyiris.io — the
+// `courses` campaign, which `iris som toggle` had switched OFF. 13 DMs went out in one run.
+// daemon-configs cannot answer "is it on": its `active` is the template flag, not the switch
+// `iris som toggle` writes (fl-api /api/v1/som/campaigns, the list `iris som status` reads).
+async function fetchSomCampaignSwitches ({ fetch: doFetch = fetch, identity, apiUrl } = {}) {
+  apiUrl = apiUrl || process.env.IRIS_FL_API_URL || process.env.FL_API_URL || 'https://raichu.heyiris.io'
+  const { token } = identity || resolveDaemonIdentity()
+  if (!token) return { error: 'no API token' }
+  try {
+    const res = await doFetch(`${apiUrl.replace(/\/$/, '')}/api/v1/som/campaigns`, {
+      headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+      signal: AbortSignal.timeout(15000),
+    })
+    if (!res.ok) return { error: `som/campaigns returned ${res.status}` }
+    const list = (await res.json())?.data?.campaigns
+    if (!Array.isArray(list)) return { error: 'som/campaigns response has no campaign list' }
+    return { list }
+  } catch (err) {
+    return { error: `som/campaigns fetch failed: ${err.message}` }
+  }
+}
+
+// Pure decision: may this som task run? Returns { ok: true, config } or { ok: false, reason }.
+// Every refusal ends "Nothing was sent." — there is no default campaign, board or account.
+function resolveSomCampaign (campaign, configs, switches) {
+  const known = Object.keys(configs || {})
+  const name = String(campaign || '').trim()
+  const config = name && Object.prototype.hasOwnProperty.call(configs || {}, name) ? configs[name] : null
+  if (!config) {
+    return {
+      ok: false,
+      reason: `SOM not run: "${name.slice(0, 40)}" is not a campaign (known: ${known.join(', ') || 'none'}). ` +
+        'A som task must name its campaign as the first word of the prompt; none is assumed. Nothing was sent.',
+    }
+  }
+  if (!config.boardId) {
+    return { ok: false, reason: `SOM not run: campaign "${name}" has no board. Nothing was sent.` }
+  }
+  if (!Array.isArray(switches)) {
+    return { ok: false, reason: `SOM not run: could not read whether "${name}" is switched on. Nothing was sent.` }
+  }
+  const sw = switches.find(c => c && c.name === name)
+  if (!sw || sw.active !== true) {
+    return {
+      ok: false,
+      reason: `SOM not run: campaign "${name}" is switched off (iris som status). Nothing was sent.`,
+    }
+  }
+  return { ok: true, config }
+}
+
 async function getCampaignConfigs (freelabelRoot, opts = {}) {
   const { data: dbData, error } = await fetchDbCampaignConfigs(opts)
   if (dbData?.configs && Object.keys(dbData.configs).length > 0) {
@@ -2875,10 +2930,16 @@ class TaskExecutor {
           }
           console.log(`[executor] Campaign configs loaded from ${configSource}`)
 
-          const campaignConfig = somCampaignConfigs[campaign]
-          if (!campaignConfig) {
-            console.log(`[executor] ⚠️  Unknown SOM campaign: "${campaign}". Valid: ${Object.keys(somCampaignConfigs).join(', ')}`)
+          // #195924: no named campaign, or its switch is off → refuse. Never fall through to
+          // the spec's defaults (that is how board 38 sent while switched off).
+          const somSwitches = await fetchSomCampaignSwitches()
+          const somGate = resolveSomCampaign(campaign, somCampaignConfigs, somSwitches.list)
+          if (!somGate.ok) {
+            console.log(`[executor] ⛔ ${somGate.reason}${somSwitches.error ? ` (${somSwitches.error})` : ''}`)
+            reject(new Error(somGate.reason))
+            return
           }
+          const campaignConfig = somGate.config
 
           // ── Preflight: check for eligible leads before launching Chromium ──
           if (campaignConfig?.boardId) {
@@ -6142,4 +6203,4 @@ function decryptLegacyCbc(fullPath, safeName, config) {
   }
 }
 
-module.exports = { getCampaignConfigs, _resetCampaignConfigCache, ensureSomSessions, accountEnvForScripts, TaskExecutor, envelopeBind, openEnvelopeBuffers, ENVELOPE_VERSION, ensureScriptToken, resolveUserScriptBySlug, resolveUserScriptAssets, somConfigCandidates, getSomPreflightCheck, statusForExit, resolvePlaybookCwd, headedDisplayPrefix, INBOX_SCAN_ACCOUNT_TIMEOUT_MS }
+module.exports = { getCampaignConfigs, _resetCampaignConfigCache, resolveSomCampaign, fetchSomCampaignSwitches, ensureSomSessions, accountEnvForScripts, TaskExecutor, envelopeBind, openEnvelopeBuffers, ENVELOPE_VERSION, ensureScriptToken, resolveUserScriptBySlug, resolveUserScriptAssets, somConfigCandidates, getSomPreflightCheck, statusForExit, resolvePlaybookCwd, headedDisplayPrefix, INBOX_SCAN_ACCOUNT_TIMEOUT_MS }
