@@ -122,16 +122,29 @@ daemon_up() { curl -fsS -m 3 "http://127.0.0.1:${A2A_PORT:-3200}/health" >/dev/n
 # First boot: phone access on. The marker means "we turned it on once"; after that the customer
 # owns the switch. The tunnel name is <machine>-phone; if that name is taken on the relay, fall
 # back to one that includes the account id.
+# Every try re-checks the marker and ~/.iris/phone.json: if phone access is already on (the owner
+# turned it on by hand, any name), the job is done, so a failing retry never runs over it (#195880).
+phone_on_now() {
+  [ "$(jget "$H/.iris/phone.json" enabled)" = "true" ]
+}
+
 first_boot_phone() {
-  [ -f "$ST/phone-initialized" ] && return 0
   [ "${IRIS_PHONE_ACCESS:-on}" = "off" ] && { log "phone: IRIS_PHONE_ACCESS=off, leaving it off"; return 0; }
-  local tries=0 name="${MACHINE_NAME}-phone"
+  local tries=0 name="${MACHINE_NAME}-phone" out="$ST/phone-try.log" why
   while true; do
+    [ -f "$ST/phone-initialized" ] && return 0
+    if phone_on_now; then
+      date -u +%FT%TZ > "$ST/phone-initialized"; log "phone: already on, first-boot setup done"; return 0
+    fi
     if sdk_ready && daemon_up; then
-      if "${NNP[@]}" iris hive phone on --yes --name "$name" >>"$H/.iris/logs/machine.log" 2>&1; then
+      if "${NNP[@]}" iris hive phone on --yes --name "$name" >"$out" 2>&1; then
+        cat "$out" >>"$H/.iris/logs/machine.log"
         date -u +%FT%TZ > "$ST/phone-initialized"; log "phone: on (tunnel $name)"; return 0
       fi
-      tries=$((tries + 1)); log "phone: turning on failed (try $tries, see ~/.iris/logs/machine.log)"
+      cat "$out" >>"$H/.iris/logs/machine.log"
+      tries=$((tries + 1)); why="$(grep -v '^[[:space:]]*$' "$out" | tail -1)"
+      [ "$tries" -le 3 ] && log "phone: turning on failed (try $tries): $why"
+      [ "$tries" -eq 10 ] && log "phone: still off after 10 tries. Last reason: $why. Still retrying every 2 min; to turn it on yourself: iris hive phone on"
       [ "$tries" -ge 3 ] && [ -n "$USER_ID" ] && name="${MACHINE_NAME}-u${USER_ID}-phone"
     fi
     sleep $(( tries < 5 ? 20 : 120 ))
@@ -155,7 +168,9 @@ trap 'kill 0' TERM INT
 run_engine &
 watch_engine_restart &
 run_daemon &
-( first_boot_phone; apply_kit ) &
+# The kit does not wait for phone access (#195880).
+first_boot_phone &
+apply_kit &
 # Trim the logs so the volume does not grow without bound.
 while true; do
   for f in "$H/.iris/logs/"*.log; do

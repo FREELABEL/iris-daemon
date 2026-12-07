@@ -167,3 +167,66 @@ test('supervisor: restart-engine request → TERM the engine; run_engine restart
   // and the engine reads its key from sdk/.env on every start (so the restart picks the new one up)
   assert.match(sv, /local key; key="\$\(sed -n 's\/\^IRIS_API_KEY=\/\/p' "\$H\/\.iris\/sdk\/\.env"/)
 })
+
+// #195880 — the first-boot phone loop. Runs the real function from supervisor.sh with a fake `iris`
+// CLI, no sleeps, and a fake ~/.iris; returns what it logged and how often it called `phone on`.
+function runPhoneLoop({ phoneJson, failUntil = 99, turnOnByHandAfter = 0, userId = '193' }) {
+  const os = require('os')
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'phone-loop-'))
+  const H = path.join(dir, 'home'), bin = path.join(dir, 'bin')
+  fs.mkdirSync(path.join(H, '.iris/machine'), { recursive: true }); fs.mkdirSync(path.join(H, '.iris/logs')); fs.mkdirSync(bin)
+  if (phoneJson) fs.writeFileSync(path.join(H, '.iris/phone.json'), JSON.stringify(phoneJson))
+  // The fake CLI: fails (as a full relay does) until call `failUntil`; after call `turnOnByHandAfter`
+  // the owner has turned phone on by hand.
+  fs.writeFileSync(path.join(bin, 'iris'), `#!/bin/bash
+n=$(( $(cat "${dir}/calls" 2>/dev/null || echo 0) + 1 )); echo $n > "${dir}/calls"; echo "$*" >> "${dir}/args"
+if [ ${turnOnByHandAfter} -gt 0 ] && [ $n -ge ${turnOnByHandAfter} ]; then echo '{"enabled":true,"name":"by-hand"}' > "${H}/.iris/phone.json"; fi
+if [ $n -lt ${failUntil} ]; then echo "relay: this account already has 10 tunnel names"; exit 1; fi
+echo '{"enabled":true}' > "${H}/.iris/phone.json"; echo ok
+`, { mode: 0o755 })
+  const sv = fs.readFileSync(path.join(__dirname, '../rootfs/supervisor.sh'), 'utf-8')
+  const fn = (name) => sv.slice(sv.indexOf(`${name}() {`), sv.indexOf('\n}\n', sv.indexOf(`${name}() {`)) + 3)
+  const line = (name) => sv.split('\n').find((l) => l.startsWith(`${name}() {`))
+  const script = [
+    `H=${JSON.stringify(H)}; ST="$H/.iris/machine"; MACHINE_NAME=box; USER_ID=${userId}; NNP=(); PATH=${JSON.stringify(bin)}:$PATH`,
+    'log() { echo "LOG $*"; }', 'sleep() { :; }', 'sdk_ready() { :; }', 'daemon_up() { :; }',
+    line('jget'), fn('phone_on_now'), fn('first_boot_phone'), 'first_boot_phone; echo "RC $?"',
+  ].join('\n')
+  const out = execFileSync('bash', ['-c', script], { encoding: 'utf-8', timeout: 20000 })
+  const read = (f) => (fs.existsSync(f) ? fs.readFileSync(f, 'utf-8') : '')
+  return { out, calls: Number(read(path.join(dir, 'calls')) || 0), args: read(path.join(dir, 'args')), marker: fs.existsSync(path.join(H, '.iris/machine/phone-initialized')), phone: read(path.join(H, '.iris/phone.json')) }
+}
+
+test('phone loop: phone already on (turned on by hand) → done, never calls phone on', () => {
+  const r = runPhoneLoop({ phoneJson: { enabled: true, name: 'by-hand' } })
+  assert.strictEqual(r.calls, 0)
+  assert.ok(r.marker)
+  assert.match(r.out, /RC 0/)
+  assert.match(r.out, /already on/)
+})
+
+test('phone loop: turned on by hand while the loop is failing → it stops trying, phone stays on', () => {
+  const r = runPhoneLoop({ turnOnByHandAfter: 2 })
+  assert.strictEqual(r.calls, 2)
+  assert.ok(r.marker)
+  assert.match(r.phone, /"enabled":true/)
+})
+
+test('phone loop: keeps failing → one plain line with the reason, falls back to the account name', () => {
+  const r = runPhoneLoop({ failUntil: 12 })
+  assert.strictEqual(r.calls, 12)
+  assert.ok(r.marker)
+  assert.match(r.args.split('\n')[0], /--name box-phone$/)
+  assert.match(r.args.split('\n')[3], /--name box-u193-phone$/)
+  const plain = r.out.split('\n').filter((l) => /still off after 10 tries/.test(l))
+  assert.strictEqual(plain.length, 1)
+  assert.match(plain[0], /already has 10 tunnel names/)
+  assert.match(plain[0], /iris hive phone on/)
+})
+
+test('supervisor: the kit does not wait for phone access', () => {
+  const sv = fs.readFileSync(path.join(__dirname, '../rootfs/supervisor.sh'), 'utf-8')
+  assert.match(sv, /^first_boot_phone &$/m)
+  assert.match(sv, /^apply_kit &$/m)
+  assert.doesNotMatch(sv, /first_boot_phone; apply_kit/)
+})
