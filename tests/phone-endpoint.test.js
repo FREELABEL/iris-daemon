@@ -120,9 +120,12 @@ test('extractToken: Basic iris:<t>, Bearer, ?iris_token= — and the query param
 
 function standInEngine () {
   const seen = []
+  // The daemon's own version probe (#195776) is not a request a caller made: kept apart.
+  const probes = []
   const sockets = new Set()
   const server = http.createServer((req, res) => {
-    seen.push({ url: req.url, headers: req.headers })
+    if (req.url === '/global/health') probes.push({ url: req.url, headers: req.headers })
+    else seen.push({ url: req.url, headers: req.headers })
     if (req.headers.host !== `127.0.0.1:${server.address().port}`) { res.writeHead(403); return res.end('host') }
     if (req.headers.authorization !== basic('opencode', ENGINE_PASSWORD)) { res.writeHead(401); return res.end('auth') }
     if (req.url === '/event/forever') {
@@ -138,6 +141,10 @@ function standInEngine () {
         if (++i === 3) { clearInterval(t); res.end() }
       }, 200)
       return
+    }
+    if (req.url === '/global/health' && server.version !== undefined) {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      return res.end(JSON.stringify({ healthy: true, version: server.version }))
     }
     let body = ''
     req.on('data', (c) => { body += c })
@@ -155,7 +162,7 @@ function standInEngine () {
     socket.on('data', (d) => socket.write('echo:' + d))
   })
   server.closeEverything = () => { for (const s of sockets) s.destroy(); server.closeAllConnections(); server.close() }
-  return { server, seen }
+  return { server, seen, probes }
 }
 
 const listen = (server, port = 0) => new Promise((resolve) => server.listen(port, '127.0.0.1', () => resolve(server.address().port)))
@@ -640,4 +647,34 @@ test('key rotated and not picked up → every pass refused "machine key changed 
   assert.strictEqual((await upgrade(free, `/pty/abc/connect?iris_token=${owner}`)).status, 401)
   revoked = false
   assert.strictEqual((await get(free, '/session', { authorization: `Bearer ${owner}` })).status, 200)
+})
+
+// #195776: the platform gives a teammate ('member') a phone pass only when the engine keeps members
+// inside the shared projects, so the heartbeat says which engine it is (its /global/health version).
+test('heartbeat engine_version: from the engine\'s /global/health, with its own credentials; absent when unknown', { timeout: 10000 }, async (t) => {
+  const { ep, eng } = await setup(t)
+  // the first tick already asked (before the stand-in had a version): let that answer land
+  for (let i = 0; i < 50 && ep.versionFor === null; i++) await new Promise((r) => setTimeout(r, 20))
+  eng.server.version = '1.18.272'
+  ep.versionAt = 0
+  const before = eng.probes.length
+  await ep.refreshEngineVersion()
+  assert.strictEqual(ep.report().engine_version, '1.18.272')
+  assert.strictEqual(eng.probes.length, before + 1)
+  assert.strictEqual(eng.probes.at(-1).headers.authorization, basic('opencode', ENGINE_PASSWORD))
+  // asked at most once a minute
+  await ep.refreshEngineVersion()
+  assert.strictEqual(eng.probes.length, before + 1)
+})
+
+test('heartbeat engine_version: junk is never reported, and no engine means none', { timeout: 10000 }, async (t) => {
+  const { ep, eng } = await setup(t)
+  eng.server.version = '1.18.272; rm -rf /'
+  ep.versionAt = 0
+  await ep.refreshEngineVersion()
+  assert.strictEqual('engine_version' in ep.report(), false)
+  const none = makeHome({ phone: null })
+  const off = new PhoneEndpoint({ getKey: () => KEY, getNodeId: () => NODE, home: none, now: () => NOW, log: () => {} })
+  await off.refreshEngineVersion()
+  assert.strictEqual('engine_version' in off.report(), false)
 })
