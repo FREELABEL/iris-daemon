@@ -39,7 +39,7 @@ RUN arch="$( [ "${TARGETARCH:-amd64}" = "arm64" ] && echo arm64 || echo x64 )" \
 # The CLI's own `iris serve` is a different (v2 web) server: it answers /global/health with HTML.
 FROM ${NODE_IMAGE} AS engine
 ARG TARGETARCH
-ARG DESKTOP_VERSION=1.18.268
+ARG DESKTOP_VERSION=1.18.269
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
 WORKDIR /e
 RUN arch="$( [ "${TARGETARCH:-amd64}" = "arm64" ] && echo arm64 || echo x64 )" \
@@ -50,7 +50,7 @@ RUN arch="$( [ "${TARGETARCH:-amd64}" = "arm64" ] && echo arm64 || echo x64 )" \
 # ── the machine ──
 FROM ${NODE_IMAGE}
 ARG IRIS_VERSION=1.5.98
-ARG DESKTOP_VERSION=1.18.268
+ARG DESKTOP_VERSION=1.18.269
 ARG MACHINE_REVISION=dev
 # iptables is for the best-effort egress lock (works only where the platform grants NET_ADMIN).
 # Keys out of the agent's reach (#195839): the agent's commands run as iris-agent, which shares only
