@@ -365,6 +365,10 @@ const liveDesktopEngine = (home) => desktopEngines(home || os.homedir())[0] || n
 class PhoneEndpoint {
   constructor ({ getKey, getNodeId, access, keyRevoked, home = os.homedir(), now = () => Date.now(), log = (m) => console.log(`[phone] ${m}`) }) {
     Object.assign(this, { home, now, log })
+    // The engine's version, for the heartbeat (#195776): which base it was read from, and when.
+    this.engineVersion = null
+    this.versionFor = null
+    this.versionAt = 0
     this.server = null
     this.port = null
     this.sockets = new Set()
@@ -393,9 +397,40 @@ class PhoneEndpoint {
         this.dropConnections()
       }
       this.dropRemoved()
+      this.refreshEngineVersion().catch(() => {})
     } catch (err) {
       this.log(`tick failed: ${err.message}`)
     }
+  }
+
+  /**
+   * Which IRIS Desktop engine answers the phone: its /global/health version, asked with its own
+   * credentials at most once a minute (and again when Desktop relaunches on another port). The
+   * platform gives a teammate a phone pass only for an engine that keeps them inside the shared
+   * projects (fl-iris-api HivePhone::enforcesMemberGate), so an unreadable version is reported as none.
+   */
+  async refreshEngineVersion () {
+    const e = liveDesktopEngine(this.home)
+    if (!e) {
+      this.engineVersion = null
+      this.versionFor = null
+      return null
+    }
+    if (this.versionFor === e.base && this.now() - this.versionAt < 60_000) return this.engineVersion
+    this.versionAt = this.now()
+    const json = await new Promise((resolve) => {
+      const req = http.get(`${e.base}/global/health`, { headers: { authorization: e.authorization }, timeout: 3000 }, (res) => {
+        let b = ''
+        res.on('data', (c) => { if (b.length < 4096) b += c })
+        res.on('end', () => { try { resolve(res.statusCode === 200 ? JSON.parse(b) : null) } catch { resolve(null) } })
+      })
+      req.on('timeout', () => req.destroy())
+      req.on('error', () => resolve(null))
+    })
+    const v = json && typeof json.version === 'string' && /^\d{1,4}\.\d{1,4}\.\d{1,6}$/.test(json.version) ? json.version : null
+    this.versionFor = e.base
+    this.engineVersion = v
+    return v
   }
 
   start (port) {
@@ -453,6 +488,8 @@ class PhoneEndpoint {
       // Every relay address this tunnel is live on, primary first (a newer platform picks from these).
       urls,
       engine: liveDesktopEngine(this.home) ? 'running' : 'stopped',
+      // Which engine (#195776). Only when known, and only for the engine running now.
+      ...(this.engineVersion && liveDesktopEngine(this.home)?.base === this.versionFor ? { engine_version: this.engineVersion } : {}),
       // This daemon verifies hp2 passes (#194804). The platform mints hp2 only for a machine that
       // says so, so a phone reaching an older daemon still gets an hp1 it can use.
       hp2: true,
