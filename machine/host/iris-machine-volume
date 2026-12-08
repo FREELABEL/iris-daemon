@@ -1,0 +1,79 @@
+#!/bin/sh
+# iris-machine-volume — the ONE root step behind an encrypted IRIS machine (#195965).
+#
+# Installed root-owned as /usr/local/sbin/iris-machine-volume, with a sudoers rule that lets the
+# daemon's user run exactly this file (machine/host/sudoers-iris-machine-volume). The daemon never
+# gets cryptsetup or mount itself.
+#
+#   check                       exit 0 if this host can make encrypted machines
+#   create  <name> <size_gb>    new LUKS2 file + ext4, opened and mounted     (key on stdin)
+#   open    <name>              open + mount an existing one (after a reboot)  (key on stdin)
+#   close   <name>              unmount + close; the data stays, locked
+#   destroy <name>              close, erase the LUKS header, delete the file
+#   attest  <name>              print {"encrypted":true,...} only if /data really sits on dm-crypt
+#
+# The machine's /data is <mount>/data, a folder that exists ONLY inside the opened volume. While
+# the volume is closed the path does not exist, so `docker --mount type=bind` refuses to start the
+# container rather than starting it on an empty, unencrypted folder.
+#
+# The key is never an argument (argv is visible to every user in `ps`): it arrives on stdin and goes
+# straight to cryptsetup's --key-file=-.
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+BASE=/var/lib/iris-machines
+NAME_RE='^iris-m-[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$'
+
+die() { echo "iris-machine-volume: $*" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || die "must run as root (through sudo)"
+
+cmd="${1:-}"; name="${2:-}"
+if [ "$cmd" != check ]; then
+  printf '%s' "$name" | grep -Eq "$NAME_RE" || die "bad machine name"
+fi
+img="$BASE/$name.luks"; map="$name"; mnt="$BASE/mnt/$name"; dev="/dev/mapper/$map"
+
+is_open()    { [ -b "$dev" ]; }
+is_mounted() { mountpoint -q "$mnt" 2>/dev/null; }
+
+case "$cmd" in
+  check)
+    command -v cryptsetup >/dev/null || die "cryptsetup is not installed"
+    command -v mkfs.ext4 >/dev/null || die "mkfs.ext4 is not installed"
+    mkdir -p "$BASE/mnt" && chmod 700 "$BASE" && echo ok ;;
+  create)
+    size="${3:-}"
+    printf '%s' "$size" | grep -Eq '^[1-9][0-9]{0,2}$' || die "size must be 1-999 GB"
+    [ ! -e "$img" ] || die "$name already has a volume"
+    mkdir -p "$BASE/mnt"; chmod 700 "$BASE"
+    fallocate -l "${size}G" "$img"; chmod 600 "$img"
+    cryptsetup luksFormat --type luks2 -q --key-file=- --keyfile-size=64 "$img"
+    # the key is exactly 64 bytes (hex); create reads it twice (format, then open)
+    cryptsetup open --key-file=- --keyfile-size=64 "$img" "$map"
+    mkfs.ext4 -q -L "$name" "$dev"
+    mkdir -p "$mnt"; mount -o nodev,nosuid "$dev" "$mnt"
+    mkdir -p "$mnt/data"; chmod 755 "$mnt/data"
+    echo "$mnt/data" ;;
+  open)
+    [ -e "$img" ] || die "$name has no volume"
+    is_open || cryptsetup open --key-file=- --keyfile-size=64 "$img" "$map"
+    mkdir -p "$mnt"; is_mounted || mount -o nodev,nosuid "$dev" "$mnt"
+    [ -d "$mnt/data" ] || die "volume opened but has no data folder"
+    echo "$mnt/data" ;;
+  close)
+    if is_mounted; then umount "$mnt"; fi
+    if is_open; then cryptsetup close "$map"; fi
+    echo closed ;;
+  destroy)
+    if is_mounted; then umount "$mnt"; fi
+    if is_open; then cryptsetup close "$map"; fi
+    if [ -e "$img" ]; then cryptsetup erase -q "$img" 2>/dev/null || true; rm -f "$img"; fi
+    rmdir "$mnt" 2>/dev/null || true
+    echo destroyed ;;
+  attest)
+    is_mounted || die "not mounted"
+    src="$(findmnt -n -o SOURCE --target "$mnt/data")"
+    # The volume's own device and every layer under it; a crypt layer must be among them.
+    lsblk -s -n -o TYPE "$src" | grep -qx crypt || die "not on an encrypted device"
+    printf '{"encrypted":true,"method":"luks","device":"%s","attested_by":"host"}\n' "$map" ;;
+  *) die "usage: check | create <name> <size_gb> | open <name> | close <name> | destroy <name> | attest <name>" ;;
+esac

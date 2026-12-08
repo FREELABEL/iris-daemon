@@ -111,3 +111,91 @@ describe('wiring', () => {
     assert.match(ix, /machine_host: require\('\.\/machine-host-task'\)\.capability\(\)/)
   })
 })
+
+// ── #195965: encrypted /data ────────────────────────────────────────────────────────────────────
+const VKEY = 'a'.repeat(64)
+function fakeHelper (over = {}) {
+  const calls = []
+  const helper = async (args, opts = {}) => {
+    calls.push({ args, input: opts.input || '' })
+    if (over[args[0]]) return over[args[0]](args)
+    if (args[0] === 'open' || args[0] === 'create') return { code: 0, stdout: `/var/lib/iris-machines/mnt/${args[1]}/data\n`, stderr: '' }
+    if (args[0] === 'attest') return { code: 0, stdout: JSON.stringify({ encrypted: true, method: 'luks', device: args[1], attested_by: 'host' }), stderr: '' }
+    return { code: 0, stdout: '', stderr: '' }
+  }
+  return { helper, calls }
+}
+const encCloud = (key = VKEY) => ({ get: async (p) => /boot-env$/.test(p) ? { env: BOOT } : (/machines\/iris-m-team\/volume-key$/.test(p) ? { key } : (() => { throw new Error('unexpected ' + p) })()) })
+
+describe('machine_host up, encrypted (#195965)', () => {
+  it('opens (or creates) the LUKS volume, binds /data from inside it, and reports the host\'s attestation', async () => {
+    const d = fakeDocker(); const h = fakeHelper({ open: () => ({ code: 1, stdout: '', stderr: 'iris-machine-volume: iris-m-team has no volume' }) })
+    const r = await mh.runMachineHostTask(up({ encrypted: true }), { docker: d.docker, cloud: encCloud(), helper: h.helper, ownerUserId: '193' })
+    assert.equal(r.status, 'completed', r.error)
+    assert.deepEqual(h.calls.map((c) => c.args[0]), ['open', 'create', 'attest'])
+    const create = h.calls.find((c) => c.args[0] === 'create')
+    assert.deepEqual(create.args, ['create', 'iris-m-team', '20']) // small = 20 GB
+    assert.equal(create.input, VKEY + VKEY) // the key goes on stdin, twice (format + open)
+    const run = d.calls.find((a) => a[0] === 'run'); const s = run.join(' ')
+    assert.ok(s.includes('--mount type=bind,src=/var/lib/iris-machines/mnt/iris-m-team/data,dst=/data'))
+    assert.ok(s.includes('--tmpfs /tmp:rw,nosuid,nodev,size=512m'))
+    assert.ok(s.includes('iris.machine.encrypted=1'))
+    assert.ok(!run.includes('-v'), 'no plain docker volume for an encrypted machine')
+    assert.deepEqual(r.metadata.disk, { encrypted: true, method: 'luks', device: 'iris-m-team', attested_by: 'host' })
+    // The volume key is never in argv or in what goes back to the cloud.
+    assert.ok(!d.calls.some((a) => a.join(' ').includes(VKEY)))
+    assert.ok(!h.calls.some((c) => c.args.join(' ').includes(VKEY)))
+    assert.ok(!JSON.stringify(r).includes(VKEY))
+  })
+  it('never falls back to an unencrypted machine when the key is missing or malformed', async () => {
+    for (const key of [null, '', 'short', 'Z'.repeat(64)]) {
+      const d = fakeDocker(); const h = fakeHelper()
+      const r = await mh.runMachineHostTask(up({ encrypted: true }), { docker: d.docker, cloud: encCloud(key), helper: h.helper, ownerUserId: '193' })
+      assert.equal(r.status, 'failed', String(key)); assert.match(r.error, /volume key/)
+      assert.equal(h.calls.length, 0); assert.ok(!d.calls.some((a) => a[0] === 'run'))
+    }
+  })
+  it('refuses to start, and closes the volume, if it cannot prove it is encrypted', async () => {
+    const d = fakeDocker(); const h = fakeHelper({ attest: () => ({ code: 1, stdout: '', stderr: 'not on an encrypted device' }) })
+    const r = await mh.runMachineHostTask(up({ encrypted: true }), { docker: d.docker, cloud: encCloud(), helper: h.helper, ownerUserId: '193' })
+    assert.equal(r.status, 'failed'); assert.match(r.error, /prove/)
+    assert.ok(h.calls.some((c) => c.args[0] === 'close')); assert.ok(!d.calls.some((a) => a[0] === 'run'))
+  })
+  it('an unencrypted machine never touches the helper', async () => {
+    const d = fakeDocker(); const h = fakeHelper()
+    const r = await mh.runMachineHostTask(up(), { docker: d.docker, cloud: cloudWith(BOOT), helper: h.helper, ownerUserId: '193' })
+    assert.equal(r.status, 'completed'); assert.equal(h.calls.length, 0); assert.equal(r.metadata.disk, undefined)
+  })
+})
+
+describe('machine_host down, encrypted', () => {
+  it('destroys the encrypted volume instead of a docker volume', async () => {
+    const d = fakeDocker(); const h = fakeHelper()
+    const r = await mh.runMachineHostTask({ id: 't3', user_id: 193, config: { action: 'down', name: 'iris-m-team', encrypted: true } }, { docker: d.docker, helper: h.helper, ownerUserId: '193' })
+    assert.equal(r.status, 'completed')
+    assert.deepEqual(h.calls.map((c) => c.args.join(' ')), ['destroy iris-m-team'])
+    assert.ok(!d.calls.some((a) => a[0] === 'volume'))
+  })
+})
+
+describe('reconcile after a host restart', () => {
+  it('reopens locked encrypted machines with keys from the platform, and leaves a released one locked', async () => {
+    const d = fakeDocker({ ps: () => ({ code: 0, stdout: 'iris-m-team\texited\niris-m-gone\texited\niris-m-live\trunning\n', stderr: '' }) })
+    const h = fakeHelper()
+    const cloud = { get: async (p) => { if (p.includes('iris-m-gone')) throw new Error('404 lease released'); return { key: VKEY } } }
+    const res = await mh.reconcileEncryptedMachines({ cloud, docker: d.docker, helper: h.helper, log: () => {} })
+    assert.deepEqual(res.map((x) => [x.name, x.ok]), [['iris-m-team', true], ['iris-m-gone', false]])
+    assert.ok(d.calls.some((a) => a.join(' ') === 'start iris-m-team'))
+    assert.ok(!d.calls.some((a) => a.join(' ') === 'start iris-m-gone'))
+    assert.ok(!h.calls.some((c) => c.args[1] === 'iris-m-gone'), 'no key → the volume is never touched')
+    assert.ok(!h.calls.some((c) => c.args[1] === 'iris-m-live'), 'a running machine is left alone')
+  })
+})
+
+describe('wiring (#195965)', () => {
+  it('the heartbeat advertises machine_host_encrypted and the daemon reconciles on start', () => {
+    const ix = fs.readFileSync(path.join(__dirname, '..', 'daemon', 'index.js'), 'utf-8')
+    assert.match(ix, /machine_host_encrypted: require\('\.\/machine-host-task'\)\.encryptedCapability\(\)/)
+    assert.match(ix, /reconcileEncryptedMachines\(\{ cloud: this\.cloud \}\)/)
+  })
+})

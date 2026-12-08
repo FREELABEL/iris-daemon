@@ -29,10 +29,61 @@ const NAME_RE = /^iris-m-[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/
 const NETWORK = 'iris-machines'
 const SUBNET = '172.31.250.0/24'
 const SIZES = Object.freeze({
-  small: { cpus: '1', memory: '2g' },
-  medium: { cpus: '2', memory: '4g' },
-  large: { cpus: '4', memory: '8g' }
+  small: { cpus: '1', memory: '2g', diskGb: 20 },
+  medium: { cpus: '2', memory: '4g', diskGb: 40 },
+  large: { cpus: '4', memory: '8g', diskGb: 80 }
 })
+// #195965: the one root step (machine/host/iris-machine-volume), run through a sudoers rule that
+// allows exactly this file. The daemon never gets cryptsetup or mount itself.
+const VOLUME_HELPER = '/usr/local/sbin/iris-machine-volume'
+const KEY_RE = /^[0-9a-f]{64}$/
+
+function runHelper (args, { input = '', timeoutMs = 600000 } = {}) {
+  return new Promise((resolve) => {
+    const { spawn } = require('child_process')
+    let out = ''; let err = ''
+    const p = spawn('sudo', ['-n', VOLUME_HELPER, ...args], { stdio: ['pipe', 'pipe', 'pipe'] })
+    const t = setTimeout(() => p.kill('SIGKILL'), timeoutMs)
+    p.stdout.on('data', (d) => { out += d })
+    p.stderr.on('data', (d) => { err += d })
+    p.on('error', (e) => { clearTimeout(t); resolve({ code: 127, stdout: '', stderr: e.message }) })
+    p.on('close', (code) => { clearTimeout(t); resolve({ code: code ?? 1, stdout: out, stderr: err }) })
+    p.stdin.end(input)
+  })
+}
+
+// Advertised as task_capabilities.machine_host_encrypted: the helper is installed and sudo lets
+// this user run it without a password. Checked once per daemon start.
+let _encCap = null
+function encryptedCapability ({ exec = require('child_process').execFileSync } = {}) {
+  if (_encCap !== null) return _encCap
+  try {
+    exec('sudo', ['-n', VOLUME_HELPER, 'check'], { timeout: 10000, stdio: ['ignore', 'pipe', 'ignore'] })
+    _encCap = true
+  } catch {
+    _encCap = false
+  }
+  return _encCap
+}
+
+/** Open (or create) the machine's encrypted volume and prove it. Returns { dataPath, attestation }. */
+async function openEncryptedVolume (name, size, key, helper = runHelper) {
+  if (!KEY_RE.test(String(key || ''))) throw new Error('the platform sent no usable volume key; refusing to start unencrypted')
+  let r = await helper(['open', name], { input: key })
+  if (r.code !== 0 && /has no volume/.test(r.stderr)) {
+    r = await helper(['create', name, String(SIZES[size].diskGb)], { input: key + key })
+  }
+  if (r.code !== 0) throw new Error(`could not open the encrypted volume: ${r.stderr.trim().slice(0, 200)}`)
+  const dataPath = r.stdout.trim().split('\n').pop()
+  const a = await helper(['attest', name])
+  let attestation = null
+  try { attestation = JSON.parse(a.stdout.trim()) } catch { /* below */ }
+  if (a.code !== 0 || attestation?.encrypted !== true) {
+    await helper(['close', name])
+    throw new Error('the volume did not prove it is encrypted; refusing to start')
+  }
+  return { dataPath, attestation }
+}
 // The boot contract (machine/README.md). Anything else in the env is refused, not passed along.
 const BOOT_KEYS = Object.freeze([
   'IRIS_API_URL', 'NODE_API_KEY', 'IRIS_API_KEY', 'IRIS_USER_ID', 'IRIS_MACHINE_NAME',
@@ -88,7 +139,7 @@ function cleanEnv (env) {
   return out
 }
 
-function runArgs (name, image, size, envFile) {
+function runArgs (name, image, size, envFile, encryptedDataPath = null) {
   const s = SIZES[size]
   return [
     'run', '-d', '--name', name, '--hostname', name,
@@ -99,7 +150,17 @@ function runArgs (name, image, size, envFile) {
     '--cap-add', 'NET_ADMIN',
     '--label', 'iris.machine=1', '--label', `iris.machine.name=${name}`,
     '--env-file', envFile,
-    '-v', `${name}-data:/data`,
+    ...(encryptedDataPath
+      ? [
+          // #195965: /data is a folder that exists only inside the opened LUKS volume. type=bind
+          // REFUSES a missing source, so a locked volume means the machine does not start, rather
+          // than starting on an empty unencrypted folder. /tmp in RAM: nothing lands in the
+          // container's writable layer on the unencrypted host disk.
+          '--mount', `type=bind,src=${encryptedDataPath},dst=/data`,
+          '--tmpfs', '/tmp:rw,nosuid,nodev,size=512m',
+          '--label', 'iris.machine.encrypted=1'
+        ]
+      : ['-v', `${name}-data:/data`]),
     image
   ]
 }
@@ -113,12 +174,43 @@ async function ensureNetwork (docker) {
 }
 
 /**
+ * After the host restarts, an encrypted machine's volume is closed (the key was only ever in RAM),
+ * so docker's restart policy cannot bring it back: its bind source does not exist. On daemon start,
+ * ask the platform for each one's key again, reopen the volume and start the container. A lease that
+ * was released meanwhile gets no key (404), so its data stays locked for good.
+ */
+async function reconcileEncryptedMachines ({ cloud, docker = dockerExec, helper = runHelper, log = console.log } = {}) {
+  const ls = await docker(['ps', '-a', '--filter', 'label=iris.machine.encrypted=1', '--format', '{{.Names}}\t{{.State}}'], { timeoutMs: 15000 })
+  if (ls.code !== 0) return []
+  const results = []
+  for (const line of ls.stdout.trim().split('\n').filter(Boolean)) {
+    const [name, state] = line.split('\t')
+    if (!NAME_RE.test(name) || state === 'running') continue
+    try {
+      const k = await cloud.get(`/api/v6/node-agent/machines/${encodeURIComponent(name)}/volume-key`)
+      const r = await helper(['open', name], { input: String(k?.key || '') })
+      if (r.code !== 0) throw new Error(r.stderr.trim().slice(0, 160))
+      const a = await helper(['attest', name])
+      if (a.code !== 0) throw new Error('volume did not prove it is encrypted')
+      const st = await docker(['start', name], { timeoutMs: 60000 })
+      results.push({ name, ok: st.code === 0 })
+      log(`[machine-host] reopened ${name}'s encrypted volume and started it${st.code === 0 ? '' : ' (start failed)'}`)
+    } catch (e) {
+      results.push({ name, ok: false, error: e.message })
+      log(`[machine-host] ${name} stays locked: ${e.message}`)
+    }
+  }
+  return results
+}
+
+/**
  * @param {object} task  { id, user_id, config: { action, name, image?, size? } }
  * @param {object} deps  { cloud (get), docker, ownerUserId, tmpRoot }
  */
 async function runMachineHostTask (task, deps = {}) {
   const started = Date.now()
   const docker = deps.docker || dockerExec
+  const helper = deps.helper || runHelper
   const owner = deps.ownerUserId !== undefined ? deps.ownerUserId : readOwnerUserId()
   const done = (status, output, error) => ({
     status, output: output || '', error: error || undefined, duration_ms: Date.now() - started,
@@ -140,8 +232,15 @@ async function runMachineHostTask (task, deps = {}) {
   if (action === 'down') {
     // Idempotent: a container or volume that is already gone is the outcome we wanted.
     const rm = await docker(['rm', '-f', name], { timeoutMs: 60000 })
-    const vol = await docker(['volume', 'rm', '-f', `${name}-data`], { timeoutMs: 60000 })
     const goneOk = (r) => r.code === 0 || /no such (container|volume)/i.test(r.stderr)
+    if (task.config.encrypted === true) {
+      // #195965: erase the LUKS header and delete the file. The platform drops the key with the
+      // lease, so even a copy taken earlier cannot be opened again.
+      const d = await helper(['destroy', name])
+      if (!goneOk(rm) || d.code !== 0) return done('failed', '', `could not remove ${name}: ${(rm.stderr || d.stderr).trim().slice(0, 200)}`)
+      return done('completed', `removed ${name} and destroyed its encrypted volume`)
+    }
+    const vol = await docker(['volume', 'rm', '-f', `${name}-data`], { timeoutMs: 60000 })
     if (!goneOk(rm) || !goneOk(vol)) return done('failed', '', `could not remove ${name}: ${(rm.stderr || vol.stderr).trim().slice(0, 200)}`)
     return done('completed', `removed ${name} and its volume`)
   }
@@ -149,15 +248,25 @@ async function runMachineHostTask (task, deps = {}) {
   // up
   const image = task.config.image
   const size = task.config.size || 'small'
+  const encrypted = task.config.encrypted === true
   let dir = null
+  let attestation = null
+  let encryptedDataPath = null
   try {
     const res = await deps.cloud.get(`/api/v6/node-agent/tasks/${encodeURIComponent(task.id)}/boot-env`)
     const env = cleanEnv(res?.env)
     await ensureNetwork(docker)
     const pull = await docker(['pull', '-q', image], { timeoutMs: 600000 })
     if (pull.code !== 0) return done('failed', '', `could not pull ${image}: ${pull.stderr.trim().slice(0, 200)}`)
-    const vol = await docker(['volume', 'create', `${name}-data`], { timeoutMs: 30000 })
-    if (vol.code !== 0) return done('failed', '', `could not create the volume: ${vol.stderr.trim().slice(0, 200)}`)
+    if (encrypted) {
+      // The key comes from the platform over this node's own channel and only ever sits in this
+      // process and the helper's stdin; never on this disk, never in argv.
+      const k = await deps.cloud.get(`/api/v6/node-agent/machines/${encodeURIComponent(name)}/volume-key`)
+      ;({ dataPath: encryptedDataPath, attestation } = await openEncryptedVolume(name, size, k?.key, helper))
+    } else {
+      const vol = await docker(['volume', 'create', `${name}-data`], { timeoutMs: 30000 })
+      if (vol.code !== 0) return done('failed', '', `could not create the volume: ${vol.stderr.trim().slice(0, 200)}`)
+    }
 
     dir = fs.mkdtempSync(path.join(deps.tmpRoot || os.tmpdir(), 'iris-machine-'))
     fs.chmodSync(dir, 0o700)
@@ -165,9 +274,13 @@ async function runMachineHostTask (task, deps = {}) {
     fs.writeFileSync(envFile, Object.entries(env).map(([k, v]) => `${k}=${v}`).join('\n') + '\n', { mode: 0o600 })
 
     await docker(['rm', '-f', name], { timeoutMs: 60000 }) // a previous attempt's container, if any
-    const run = await docker(runArgs(name, image, size, envFile), { timeoutMs: 120000 })
+    const run = await docker(runArgs(name, image, size, envFile, encryptedDataPath), { timeoutMs: 120000 })
     if (run.code !== 0) return done('failed', '', `docker run failed: ${run.stderr.trim().slice(0, 200)}`)
-    return done('completed', `started ${name} (${image}, ${size}) on the ${NETWORK} network`)
+    const r = done('completed', `started ${name} (${image}, ${size}${encrypted ? ', encrypted volume' : ''}) on the ${NETWORK} network`)
+    // The HOST vouches for the machine's disk: the platform marks the machine disk_encrypted from
+    // this, because a machine cannot see the host's block layers to prove it itself.
+    if (attestation) r.metadata.disk = attestation
+    return r
   } catch (e) {
     return done('failed', '', e.message)
   } finally {
@@ -175,4 +288,4 @@ async function runMachineHostTask (task, deps = {}) {
   }
 }
 
-module.exports = { runMachineHostTask, capability, validate, cleanEnv, runArgs, IMAGE_RE, NAME_RE, NETWORK, SIZES, BOOT_KEYS }
+module.exports = { runMachineHostTask, reconcileEncryptedMachines, capability, encryptedCapability, openEncryptedVolume, validate, cleanEnv, runArgs, IMAGE_RE, NAME_RE, NETWORK, SIZES, BOOT_KEYS, VOLUME_HELPER }
