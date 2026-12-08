@@ -1615,6 +1615,18 @@ class TaskExecutor {
         return
       }
 
+      // ── Short-circuit: machine_host — run a rented IRIS machine as a container here (#195950) ──
+      // Owner-only, no command from the task, keys fetched once over this node's own channel.
+      if (task.type === 'machine_host') {
+        const { runMachineHostTask } = require('./machine-host-task')
+        const payload = await runMachineHostTask(task, { cloud: this.cloud })
+        clearInterval(progressInterval)
+        outputStream.stop().catch(() => {})
+        console.log(`[machine-host] ${task.config?.action || '-'} ${task.config?.name || '-'} → ${payload.status}${payload.error ? '  ' + payload.error : ''}`)
+        await this.cloud.submitResult(taskId, payload)
+        return
+      }
+
       // ── Short-circuit: hive_search — local search across inbox + iMessage ──
       if (task.type === 'hive_search') {
         const searchQuery = (task.prompt || '').trim().toLowerCase()

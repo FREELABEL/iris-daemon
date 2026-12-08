@@ -696,6 +696,8 @@ class Daemon {
             // #194307: a shared room's Stop. Advertised so the cloud only sends session_abort to
             // a daemon that implements it — an older one would run its prompt as a shell command.
             session_abort: true,
+            // #195950: can run rented IRIS machines as local containers (docker answers here).
+            machine_host: require('./machine-host-task').capability(),
             browser_use: require('./browser-use-task').browserUseCapability(),
             // #187922: the type plus which desktops this node can bring up (own / Lume VM / container).
             ...require('./computer-use-task').computerUseCapabilities()
