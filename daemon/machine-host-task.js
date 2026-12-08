@@ -139,7 +139,7 @@ function cleanEnv (env) {
   return out
 }
 
-function runArgs (name, image, size, envFile, encryptedDataPath = null) {
+function runArgs (name, image, size, envFile, encryptedDataPath = null, attestation = null) {
   const s = SIZES[size]
   return [
     'run', '-d', '--name', name, '--hostname', name,
@@ -158,7 +158,10 @@ function runArgs (name, image, size, envFile, encryptedDataPath = null) {
           // container's writable layer on the unencrypted host disk.
           '--mount', `type=bind,src=${encryptedDataPath},dst=/data`,
           '--tmpfs', '/tmp:rw,nosuid,nodev,size=512m',
-          '--label', 'iris.machine.encrypted=1'
+          '--label', 'iris.machine.encrypted=1',
+          // The host's attestation, so the machine's own PHI gate can agree with the platform
+          // (lib/disk-encryption hostAttestation). No secret in it.
+          ...(attestation ? ['-e', `IRIS_HOST_DISK_ATTESTATION=${JSON.stringify(attestation)}`] : [])
         ]
       : ['-v', `${name}-data:/data`]),
     image
@@ -274,7 +277,7 @@ async function runMachineHostTask (task, deps = {}) {
     fs.writeFileSync(envFile, Object.entries(env).map(([k, v]) => `${k}=${v}`).join('\n') + '\n', { mode: 0o600 })
 
     await docker(['rm', '-f', name], { timeoutMs: 60000 }) // a previous attempt's container, if any
-    const run = await docker(runArgs(name, image, size, envFile, encryptedDataPath), { timeoutMs: 120000 })
+    const run = await docker(runArgs(name, image, size, envFile, encryptedDataPath, attestation), { timeoutMs: 120000 })
     if (run.code !== 0) return done('failed', '', `docker run failed: ${run.stderr.trim().slice(0, 200)}`)
     const r = done('completed', `started ${name} (${image}, ${size}${encrypted ? ', encrypted volume' : ''}) on the ${NETWORK} network`)
     // The HOST vouches for the machine's disk: the platform marks the machine disk_encrypted from
