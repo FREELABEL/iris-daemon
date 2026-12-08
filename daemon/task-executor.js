@@ -27,6 +27,7 @@ const phiVault = require('../lib/phi-vault')
 const nodeVault = require('../lib/node-vault')
 const portalCheckpoint = require('../lib/portal-checkpoint')
 const { planPeerExec } = require('./peer-exec')
+const sharedMachineGuard = require('./shared-machine-guard')
 const fs = require('fs')
 const path = require('path')
 const os = require('os')
@@ -1248,6 +1249,21 @@ class TaskExecutor {
       this._drainGate(ts)
       return
     }
+
+    // ── Shared IRIS machine (#195954): work from anyone but the owner never runs as the owner. ──
+    // Before credentials, vault values or a workspace exist. Changes nothing on a machine without
+    // the agent user (see shared-machine-guard.js for the whole rule).
+    const shared = sharedMachineGuard.classify(task)
+    if (shared.mode === 'refuse') {
+      console.warn(`[executor] [${ts()}] task ${taskId} (${task.type}) from user ${task.user_id ?? '?'} refused on a shared machine: ${shared.reason}`)
+      this.gate.release(taskId)
+      this._drainGate(ts)
+      try {
+        await this.cloud.submitResult(taskId, { status: 'failed', error: shared.reason, output: '', duration_ms: 0, metadata: { shared_machine_refusal: true } })
+      } catch { /* non-critical: the server times the task out */ }
+      return
+    }
+    if (shared.mode === 'isolate') Object.defineProperty(task, '_runAsAgent', { value: true, enumerable: false, configurable: true })
 
     // Auto-install Playwright browsers on first browser task (idempotent — instant if already installed)
     // Pin to exact version from package.json to prevent version drift across nodes
@@ -4991,6 +5007,15 @@ exit 1
         ...(task._vaultEnv || {})
       }
 
+      // #195954: another person's command on a shared IRIS machine runs as the agent user. sudo
+      // resets the environment, so nothing in spawnEnv (account key, vault values) reaches it.
+      let spawnCwd = workspace.projectDir
+      if (task._runAsAgent) {
+        ;({ cmd, args, cwd: spawnCwd } = sharedMachineGuard.isolate(cmd, args, spawnEnv))
+        spawnOptions = undefined
+        console.log(`[executor] shared machine: task ${task.id} from user ${task.user_id ?? '?'} runs as the agent user, with no keys`)
+      }
+
       // Timeout config (shared by both paths)
       const longRunningTypes = ['som_batch', 'enrich_batch', 'discover', 'som', 'inbox_scan']
       const isLongRunning = longRunningTypes.includes(task.type)
@@ -5011,7 +5036,7 @@ exit 1
       if (this.tmux.available && !task._vaultEnv) {
         let tmuxSession
         try {
-          tmuxSession = this.tmux.createForTask(task, cmd, args, spawnEnv, workspace.projectDir)
+          tmuxSession = this.tmux.createForTask(task, cmd, args, spawnEnv, spawnCwd)
         } catch (tmuxErr) {
           console.error(`[executor] tmux session creation failed, falling back to direct spawn: ${tmuxErr.message}`)
           // Fall through to direct spawn below
@@ -5143,7 +5168,7 @@ exit 1
       const stderrLines = []
       // ── Direct spawn path (fallback when tmux unavailable) ──
       const child = spawn(cmd, args, {
-        cwd: workspace.projectDir,
+        cwd: spawnCwd,
         env: spawnEnv,
         stdio: ['pipe', 'pipe', 'pipe'],
         // On Windows this carries windowsVerbatimArguments. Dropping it means node
