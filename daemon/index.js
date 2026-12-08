@@ -698,6 +698,8 @@ class Daemon {
             session_abort: true,
             // #195950: can run rented IRIS machines as local containers (docker answers here).
             machine_host: require('./machine-host-task').capability(),
+            // #195965: can give a machine an encrypted /data (helper installed, sudo allows it).
+            machine_host_encrypted: require('./machine-host-task').encryptedCapability(),
             browser_use: require('./browser-use-task').browserUseCapability(),
             // #187922: the type plus which desktops this node can bring up (own / Lume VM / container).
             ...require('./computer-use-task').computerUseCapabilities()
@@ -876,6 +878,12 @@ class Daemon {
     this.running = true
     this._writeStatusFile()
     this._startAutoUpdate()
+    // #195965: encrypted IRIS machines come back locked after a restart (the key only lived in RAM).
+    // Reopen them with keys from the platform; a released lease gets no key and stays locked.
+    if (require('./machine-host-task').encryptedCapability()) {
+      require('./machine-host-task').reconcileEncryptedMachines({ cloud: this.cloud })
+        .catch((e) => console.error(`[machine-host] reconcile failed: ${e.message}`))
+    }
     console.log(`[daemon] Ready — waiting for tasks...${this.paused ? ' (PAUSED)' : ''}`)
   }
 
