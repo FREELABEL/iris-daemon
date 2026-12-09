@@ -21,6 +21,7 @@
  */
 
 const os = require('os')
+const fs = require('fs')
 const { exec } = require('child_process')
 const EventEmitter = require('events')
 
@@ -38,6 +39,8 @@ class ResourceMonitor extends EventEmitter {
     this.timer = null
     this.lastLevel = null
     this._prevCpuTimes = null
+    this._prevCgroup = null
+    this.readCgroup = options.readCgroup || readCgroupLimits // injectable for tests (#196064)
 
     // Current state
     this.capacity = {
@@ -87,16 +90,31 @@ class ResourceMonitor extends EventEmitter {
 
   _poll () {
     const cpus = os.cpus()
-    const cores = cpus.length
+    let cores = cpus.length
     const loadAvg1m = os.loadavg()[0]
     // First poll has no previous sample: report the honest since-boot average (os.cpus() times
     // are cumulative since boot) rather than a guess. Every later poll is the last interval.
     const cpuTimes = cpuTimeTotals(cpus)
-    const sample = cpuPercent(this._prevCpuTimes, cpuTimes)
+    let sample = cpuPercent(this._prevCpuTimes, cpuTimes)
     this._prevCpuTimes = cpuTimes
+    let freeMemMB = Math.round(os.freemem() / (1024 ** 2))
+    let totalMemMB = Math.round(os.totalmem() / (1024 ** 2))
+
+    // #196064: inside a container with a CPU quota (a hive IRIS machine), os.cpus() and os.freemem()
+    // describe the HOST. A sandbox sitting at 6% of its own CPU reported the host's 97% and every job
+    // to it was refused. Measure the container's own use against its own limits instead.
+    const cg = this.readCgroup()
+    if (cg) {
+      const now = { usageUsec: cg.usageUsec, wallUsec: Number(process.hrtime.bigint() / 1000n) }
+      sample = cgroupCpuPercent(this._prevCgroup, now, cg.cpuLimitCores)
+      this._prevCgroup = now
+      cores = Math.max(1, Math.ceil(cg.cpuLimitCores))
+      if (cg.memMax) {
+        totalMemMB = Math.round(cg.memMax / (1024 ** 2))
+        freeMemMB = Math.max(0, Math.round((cg.memMax - cg.memCurrent) / (1024 ** 2)))
+      }
+    }
     const cpuPct = sample.pct
-    const freeMemMB = Math.round(os.freemem() / (1024 ** 2))
-    const totalMemMB = Math.round(os.totalmem() / (1024 ** 2))
 
     // Battery check (macOS)
     const battery = this._checkBattery()
@@ -167,6 +185,38 @@ class ResourceMonitor extends EventEmitter {
   }
 }
 
+/**
+ * cgroup v2 limits, or null when there is no CPU quota (an ordinary computer, or a container
+ * allowed every core) — then the host numbers ARE this daemon's numbers and nothing changes.
+ */
+function readCgroupLimits ({ read = (f) => fs.readFileSync(f, 'utf-8'), base = '/sys/fs/cgroup' } = {}) {
+  try {
+    const [quota, period] = read(`${base}/cpu.max`).trim().split(/\s+/)
+    if (!quota || quota === 'max') return null
+    const cpuLimitCores = Number(quota) / Number(period || 100000)
+    if (!(cpuLimitCores > 0)) return null
+    const usage = /^usage_usec\s+(\d+)/m.exec(read(`${base}/cpu.stat`))
+    if (!usage) return null
+    let memMax = null; let memCurrent = 0
+    try {
+      const m = read(`${base}/memory.max`).trim()
+      if (m !== 'max' && Number(m) > 0) { memMax = Number(m); memCurrent = Number(read(`${base}/memory.current`).trim()) || 0 }
+    } catch { /* no memory limit */ }
+    return { cpuLimitCores, usageUsec: Number(usage[1]), memMax, memCurrent }
+  } catch {
+    return null
+  }
+}
+
+/** CPU % of the quota used between two samples; the first sample reports 0 (no interval yet). */
+function cgroupCpuPercent (prev, now, limitCores) {
+  if (!prev) return { pct: 0, window: 'first' }
+  const wall = now.wallUsec - prev.wallUsec
+  if (!(wall > 0) || !(limitCores > 0)) return { pct: 0, window: 'none' }
+  const pct = ((now.usageUsec - prev.usageUsec) / (wall * limitCores)) * 100
+  return { pct: Math.max(0, Math.min(100, Math.round(pct))), window: 'interval' }
+}
+
 /** Sum busy/idle CPU time (ms) over every core of an os.cpus() snapshot. */
 function cpuTimeTotals (cpus) {
   let total = 0
@@ -221,4 +271,4 @@ function parseBattery (platform, output) {
   return { onBattery: false, percent: null }
 }
 
-module.exports = { ResourceMonitor, parseBattery, batteryCommand, cpuTimeTotals, cpuPercent }
+module.exports = { ResourceMonitor, parseBattery, batteryCommand, cpuTimeTotals, cpuPercent, readCgroupLimits, cgroupCpuPercent }
