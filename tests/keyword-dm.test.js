@@ -183,3 +183,92 @@ test('index.js mounts the route; the route spawns without blocking the loop; not
   const spec = fs.readFileSync(path.join(__dirname, '..', 'som', 'instagram-keyword-dm.spec.ts'), 'utf8')
   assert.doesNotMatch(spec, /setInterval|cron|repeat/i)
 })
+
+// ── #196092: BETA invite posts from growth-daily ──
+
+const TODAY = new Date('2026-12-14T15:00:00')
+const at = (d) => new Date(d).toISOString()
+
+test('daily cap counts real attempts by this account today, across every post', () => {
+  const ledger = { posts: {} }
+  k.appendLedger(ledger, POST, [
+    { handle: 'a', status: 'sent', dry: false, account: 'heyiris.io', time: at('2026-12-14T09:00:00') },
+    { handle: 'b', status: 'failed', error: 'could not open DM view', dry: false, account: 'HeyIris.io', time: at('2026-12-14T09:05:00') },
+    { handle: 'c', status: 'dry', dry: true, account: 'heyiris.io', time: at('2026-12-14T09:10:00') },
+    { handle: 'd', status: 'failed', error: 'session expired', dry: false, account: 'heyiris.io', time: at('2026-12-14T09:15:00') },
+    { handle: 'e', status: 'sent', dry: false, account: 'heyiris.io', time: at('2026-12-13T23:00:00') },
+    { handle: 'f', status: 'sent', dry: false, account: 'freelabelnet', time: at('2026-12-14T10:00:00') },
+  ])
+  k.appendLedger(ledger, 'https://www.instagram.com/p/OTHERPOST/', [
+    { handle: 'g', status: 'sent', dry: false, account: 'heyiris.io', time: at('2026-12-14T11:00:00') },
+    { handle: 'h', status: 'sent', dry: false, time: at('2026-12-14T11:30:00') }, // before #196092: no account
+  ])
+  assert.strictEqual(k.sentTodayByAccount(ledger, '@heyiris.io', TODAY), 4, 'a, b, g and the unlabelled h')
+  assert.strictEqual(k.sentTodayByAccount(ledger, 'freelabelnet', TODAY), 2, 'f and the unlabelled h')
+  assert.strictEqual(k.sentTodayByAccount({ posts: {} }, 'heyiris.io', TODAY), 0)
+})
+
+test('daily cap: default 20, ceiling 40', () => {
+  assert.strictEqual(k.clampDailyCap(undefined), 20)
+  assert.strictEqual(k.clampDailyCap('0'), 20)
+  assert.strictEqual(k.clampDailyCap(5), 5)
+  assert.strictEqual(k.clampDailyCap(500), 40)
+})
+
+test('targets: what is left of today\'s cap limits the run, and the skip says so', () => {
+  const { targets, skipped } = k.selectTargets({ commenters, keywords: ['pipeline'], account: 'heyiris.io', handled: new Set(), max: 10, remainingToday: 1 })
+  assert.deepStrictEqual(targets.map(t => t.handle), ['alice'])
+  assert.deepStrictEqual(skipped.filter(s => /today/.test(s.reason)).map(s => s.handle), ['carol', 'erin', 'frank'])
+  assert.strictEqual(k.selectTargets({ commenters, keywords: ['pipeline'], account: 'heyiris.io', max: 10, remainingToday: -3 }).targets.length, 0, 'over the cap already: nobody')
+  assert.strictEqual(k.selectTargets({ commenters, keywords: ['pipeline'], account: 'heyiris.io', max: 2, remainingToday: 9 }).skipped.find(s => s.handle === 'frank').reason, 'over cap (2)')
+})
+
+test('a script blank left in the message is refused: [KEY] would deliver no key at all', () => {
+  const base = { postUrl: POST, keyword: 'BETA' }
+  for (const m of ['Here is your free month: [KEY]. Download IRIS', 'Hi [Name], thanks', 'For [Firm]?']) {
+    assert.match(k.buildRunEnv({ ...base, message: m }).error, /still has \[/, m)
+  }
+  for (const m of ['Here is your free month: IRIS-7Q2-XX91. Download IRIS at heyiris.io', 'hi {handle} [sic] ok', 'see [1] and [a link]']) {
+    assert.strictEqual(k.buildRunEnv({ ...base, message: m }).error, undefined, m)
+  }
+  assert.strictEqual(k.unfilledPlaceholder('key: [KEY]'), '[KEY]')
+})
+
+test('sender rules: restricted until a date, and never-pitch-IRIS accounts; dry runs always allowed', () => {
+  const rules = k.DEFAULT_ACCOUNT_RULES
+  const iris = 'Thanks for commenting! Here is your free month of IRIS: K-1'
+  assert.match(k.senderRefusal({ account: '@HeyIris.io', message: iris, dry: false, now: new Date('2026-12-11T20:00:00'), rules }), /restricted/)
+  assert.strictEqual(k.senderRefusal({ account: 'heyiris.io', message: iris, dry: false, now: new Date('2026-12-12T08:00:00'), rules }), null)
+  assert.strictEqual(k.senderRefusal({ account: 'heyiris.io', message: iris, dry: true, now: new Date('2026-12-10T08:00:00'), rules }), null)
+  assert.match(k.senderRefusal({ account: 'thediscoverpage_', message: iris, dry: false, now: TODAY, rules }), /never pitches IRIS/)
+  assert.match(k.senderRefusal({ account: 'thediscoverpage_', message: 'get it at heyiris.io', dry: false, now: TODAY, rules }), /never/)
+  assert.strictEqual(k.senderRefusal({ account: 'thediscoverpage_', message: 'send us your best track', dry: false, now: TODAY, rules }), null)
+  assert.strictEqual(k.senderRefusal({ account: 'freelabelnet', message: iris, dry: false, now: TODAY, rules }), null)
+})
+
+test('sender rules file: replaces the defaults; missing or corrupt falls back to them', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kdm-rules-'))
+  const f = path.join(dir, 'r.json')
+  assert.strictEqual(k.readAccountRules(f), k.DEFAULT_ACCOUNT_RULES)
+  fs.writeFileSync(f, JSON.stringify({ '@FreeLabelNet': { noIris: true } }))
+  const r = k.readAccountRules(f)
+  assert.deepStrictEqual(Object.keys(r), ['freelabelnet'])
+  assert.match(k.senderRefusal({ account: 'freelabelnet', message: 'IRIS', dry: false, rules: r }), /IRIS/)
+  fs.writeFileSync(f, '[1,2]')
+  assert.strictEqual(k.readAccountRules(f), k.DEFAULT_ACCOUNT_RULES)
+})
+
+test('route body: dailyCap reaches the spec, clamped', () => {
+  const base = { postUrl: POST, keyword: 'BETA', message: 'hi' }
+  assert.strictEqual(k.buildRunEnv(base).env.DAILY_CAP, undefined, 'unset: the spec default (20)')
+  assert.strictEqual(k.buildRunEnv({ ...base, dailyCap: 5 }).env.DAILY_CAP, '5')
+  assert.strictEqual(k.buildRunEnv({ ...base, dailyCap: 900 }).env.DAILY_CAP, '40')
+})
+
+test('the spec applies the daily cap, the blank check and the sender rules, and labels each row with the account', () => {
+  const spec = fs.readFileSync(path.join(__dirname, '..', 'som', 'instagram-keyword-dm.spec.ts'), 'utf8')
+  assert.match(spec, /remainingToday: DAILY_CAP - sentToday/)
+  assert.match(spec, /kdm\.unfilledPlaceholder\(MESSAGE\)/)
+  assert.match(spec, /kdm\.senderRefusal\(/)
+  assert.strictEqual((spec.match(/account: IG_ACCOUNT \}/g) || []).length, 2, 'dry and real ledger rows both carry the account')
+})
