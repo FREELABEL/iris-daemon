@@ -36,7 +36,12 @@ const FRONTEND_TOKEN = process.env.IRIS_FRONTEND_TOKEN || (() => {
     return match?.[1]?.trim() || TOKEN;
   } catch { return TOKEN; }
 })();
-const BOARD_ID = parseInt(process.env.BOARD_ID || '38', 10);
+// #195924: no default board or strategy. An empty BOARD_ID used to become board 38 /
+// "AI Course | V3" — the `courses` campaign — and sent from it while it was switched off.
+if (!process.env.BOARD_ID || !process.env.STRATEGY) {
+  throw new Error('BOARD_ID and STRATEGY are required (run it through som.js or the daemon, which name the campaign). Nothing was sent.');
+}
+const BOARD_ID = parseInt(process.env.BOARD_ID, 10);
 const LEADS_TO_PROCESS = parseInt(process.env.LIMIT || '5', 10);
 // Strategy alias map — shell-safe aliases resolve to full names with spaces/pipes
 const STRATEGY_ALIASES: Record<string, string> = {
@@ -47,7 +52,7 @@ const STRATEGY_ALIASES: Record<string, string> = {
   'freelabelnet-v1': 'Creator Outreach | V1', 'freelabelnet': 'Creator Outreach | V1',
   'beauty-v1': 'Beauty & Wellness Outreach | V1', 'beauty': 'Beauty & Wellness Outreach | V1',
 };
-const rawStrategy = process.env.STRATEGY || 'AI Course | V3';
+const rawStrategy = process.env.STRATEGY as string;
 const STRATEGY_NAME = STRATEGY_ALIASES[rawStrategy.toLowerCase()] || rawStrategy;
 // #194809 A/B: "<STRATEGY_NAME> · A|B|C" siblings on the board are variants. Each lead is sent one of them
 // (stable per lead id), and the variant's full name is what gets journalled and recorded, so reports split by it.
