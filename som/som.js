@@ -20,6 +20,7 @@
  *   node som.js courses mode=engage platform=ig          (like + comment)
  *   node som.js courses mode=engage platform=twitter     (like + reply on X)
  *   node som.js courses mode=scrape platform=ig target=https://instagram.com/p/ABC limit=50
+ *   node som.js custom mode=connect approved=approved.json   (LinkedIn invites with a note; dry unless dry=0, #196091)
  */
 
 const { execSync } = require('child_process');
@@ -49,6 +50,8 @@ const specs = {
   instagram_follow_up:   path.join(__dirname, 'instagram-follow-up.spec.ts'),
   instagram_inbox:       path.join(__dirname, 'instagram-inbox.spec.ts'),
   whatsapp_inbox_check:  path.join(__dirname, 'whatsapp-inbox-check.spec.ts'),
+  // LinkedIn connection invites with a note (#196091): sends ONLY a person-approved file, dry by default.
+  connect:               path.join(__dirname, 'linkedin-connect.spec.ts'),
 };
 
 // Short strategy aliases (from shared config + som.js-only extras)
@@ -76,6 +79,7 @@ if (!campaign || !campaigns[campaign]) {
   console.log('    mode=engage        Like + comment on posts');
   console.log('    mode=scrape        Scrape leads from a post URL');
   console.log('    mode=followup      Scan DM inbox for replies from board leads');
+  console.log('    mode=connect       LinkedIn invites with a note from an approved file (approved=<file>; dry unless dry=0)');
   console.log('\n  Platforms:');
   console.log('    platform=ig        Instagram (default)');
   console.log('    platform=twitter   Twitter/X');
@@ -131,7 +135,7 @@ const campaignDefaultMode = {
 };
 
 // Shorthand aliases → real env var names
-const aliases = { IG: 'IG_ACCOUNT', DRY: 'DRY_RUN', TW: 'TW_ACCOUNT', ENRICH: 'AUTO_ENRICH', BOARD: 'BOARD_ID', BLOQ: 'BOARD_ID', BLOQID: 'BOARD_ID', BLOQ_ID: 'BOARD_ID', WB: 'WRITE_BACK', WRITEBACK: 'WRITE_BACK', ENGAGE: 'WARMUP',
+const aliases = { APPROVED: 'APPROVED_FILE', CONNECT_CAP: 'LINKEDIN_CONNECT_DAILY_CAP', IG: 'IG_ACCOUNT', DRY: 'DRY_RUN', TW: 'TW_ACCOUNT', ENRICH: 'AUTO_ENRICH', BOARD: 'BOARD_ID', BLOQ: 'BOARD_ID', BLOQID: 'BOARD_ID', BLOQ_ID: 'BOARD_ID', WB: 'WRITE_BACK', WRITEBACK: 'WRITE_BACK', ENGAGE: 'WARMUP',
   // mode=scrape (leadgen-scraper.spec.ts): MODE is taken for routing, so the discovery mode is discovery=
   DISCOVERY: 'DISCOVERY_MODE', SCRAPE_LIMIT: 'LIMIT', MIN_FOLLOWERS: 'FILTER_MIN_FOLLOWERS', MAX_FOLLOWERS: 'FILTER_MAX_FOLLOWERS' };
 
@@ -230,6 +234,13 @@ if (mode === 'venue') {
   }
 }
 
+// Connect mode sends only what a person approved: no file, no run (#196091).
+if (mode === 'connect' && !env.APPROVED_FILE) {
+  console.error('  Connect mode requires approved=<file> (the review screen\'s "Copy approved" JSON)');
+  console.error('  Drafts: node som/linkedin-connect-drafts.js leads.json > drafts.json, then the review screen');
+  process.exit(1);
+}
+
 // Validate scrape mode has target
 if (mode === 'scrape' && !env.TARGET_URL && !env.TARGET) {
   console.error('  Scrape mode requires target=<url>');
@@ -254,7 +265,7 @@ const spec = specs[mode];
 const cmd = `npx playwright test ${spec} --headed --timeout ${timeout}`;
 
 // ── Mode labels ─────────────────────────────────────────────────────
-const modeLabels = { outreach: 'DM OUTREACH', email: 'EMAIL OUTREACH', engage: 'ORGANIC ENGAGE', scrape: 'LEAD SCRAPE', followup: 'INBOX FOLLOW-UP', venue: 'VENUE OUTREACH', instagram_inbox_check: 'IG INBOX CHECK', linkedin_inbox_check: 'LINKEDIN INBOX CHECK', instagram_inbox: 'IG INBOX READ', whatsapp_inbox_check: 'WA INBOX CHECK' };
+const modeLabels = { outreach: 'DM OUTREACH', email: 'EMAIL OUTREACH', engage: 'ORGANIC ENGAGE', scrape: 'LEAD SCRAPE', followup: 'INBOX FOLLOW-UP', venue: 'VENUE OUTREACH', instagram_inbox_check: 'IG INBOX CHECK', linkedin_inbox_check: 'LINKEDIN INBOX CHECK', instagram_inbox: 'IG INBOX READ', whatsapp_inbox_check: 'WA INBOX CHECK', connect: 'LINKEDIN CONNECT' };
 const platformLabels = { ig: 'Instagram', twitter: 'Twitter/X', email: 'Email' };
 
 // ── Helpers ──────────────────────────────────────────────────────────
