@@ -715,6 +715,11 @@ class Daemon {
       disk_encryption: (() => {
         try { return require('../lib/disk-encryption').diskEncryptionReport() } catch { return null }
       })(),
+      // Does this node come back after a restart with nobody logged in (#196061)? A macOS
+      // LaunchAgent waits for a login; Linux needs linger for a user unit. And is this Mac backed
+      // up (#195977)? Both from an hourly cache, never probed here; omitted until the first lands.
+      ...((() => { try { const b = require('../lib/boot-start').heartbeatField(); return b === undefined ? {} : { boot_start: b } } catch { return {} } })()),
+      ...((() => { try { const b = require('../lib/backup-report').heartbeatField(); return b === undefined ? {} : { backup: b } } catch { return {} } })()),
       // Encrypted vaults on this node: names, bloq, locked, size. Never contents or file names.
       encrypted_vaults: require('../lib/encrypted-vault').heartbeatReport(),
       bridge_capabilities: (() => {
