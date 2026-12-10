@@ -139,6 +139,39 @@ function contactsFromProfile (stats, user) {
   }
 }
 
+/**
+ * The profile's own user object out of the JSON a profile page is served with. It is the object
+ * whose username is this handle and that carries profile fields; when several match, the richest.
+ */
+function findProfileUser (payloads, handle) {
+  const want = String(handle || '').replace(/^@/, '').toLowerCase()
+  let best = null
+  const walk = (o) => {
+    if (!o || typeof o !== 'object') return
+    if (Array.isArray(o)) { for (const v of o) walk(v); return }
+    if (typeof o.username === 'string' && o.username.toLowerCase() === want &&
+        ('biography' in o || 'follower_count' in o || 'edge_followed_by' in o)) {
+      if (!best || Object.keys(o).length > Object.keys(best).length) best = o
+    }
+    for (const v of Object.values(o)) if (v && typeof v === 'object') walk(v)
+  }
+  walk(payloads)
+  return best
+}
+
+/** The page's field names → the ones web_profile_info uses, so one parser reads both. Nothing is invented: a count that is absent stays absent. */
+function normalizeProfileUser (user) {
+  if (!user || typeof user !== 'object') return null
+  const u = { ...user }
+  const edge = (k, alt) => { if (!u[k] && typeof user[alt] === 'number') u[k] = { count: user[alt] } }
+  edge('edge_followed_by', 'follower_count')
+  edge('edge_follow', 'following_count')
+  edge('edge_owner_to_timeline_media', 'media_count')
+  if (!u.category_name && typeof user.category === 'string') u.category_name = user.category
+  if (u.is_business_account === undefined && typeof user.is_business === 'boolean') u.is_business_account = user.is_business
+  return u
+}
+
 const blank = (v) => v === null || v === undefined || String(v).trim() === ''
 
 /**
@@ -206,4 +239,5 @@ function bioLeadUpdate (stats, user, lead = {}, now = new Date()) {
 
 module.exports = {
   extractEmails, extractPhones, extractWebsites, unwrapInstagramLink, normalizeUrl, bioLinks, contactsFromProfile, bioLeadUpdate,
+  findProfileUser, normalizeProfileUser,
 }

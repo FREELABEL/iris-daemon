@@ -183,9 +183,14 @@ test('busyOnAccount: a run on this account, a run that holds every account, and 
   assert.deepEqual(pids('freelabelnet', { envOf }), [101, 102, 105, 106])
   // This run and the shell that started it never count.
   assert.deepEqual(pids('thebeatbox__', { envOf, spare: [109, 103] }), [101, 105])
-  // The capture and som-all work through several accounts, so they hold every account whatever their environment says.
+  // som-all works through every account, so it holds this one whatever its environment says.
   const elsewhere = () => ({ IG_ACCOUNT: 'freelabelnet' })
-  assert.deepEqual(lib.busyOnAccount(procs, 'thebeatbox__', { envOf: elsewhere }).map(p => p.pid), [101, 103, 105])
+  assert.deepEqual(lib.busyOnAccount(procs, 'thebeatbox__', { envOf: elsewhere }).map(p => p.pid), [101, 103])
+  // The reply capture holds the accounts it names, and every account when it names none we can read.
+  const capture = [{ pid: 105, args: 'bash /home/u/.iris/bridge/som/capture-replies.sh' }, { pid: 111, args: 'node playwright test capture-replies.spec.ts' }]
+  assert.deepEqual(lib.busyOnAccount(capture, 'thebeatbox__', { envOf: () => ({ CAPTURE_ACCOUNTS: 'heyiris.io:38,thediscoverpage_:80' }) }), [])
+  assert.equal(lib.busyOnAccount(capture, 'thebeatbox__', { envOf: () => ({ CAPTURE_ACCOUNTS: 'heyiris.io:38,thebeatbox__:38' }) }).length, 2)
+  assert.equal(lib.busyOnAccount(capture, 'thebeatbox__').length, 2)
   // CAPTURE_ACCOUNTS names several accounts.
   assert.deepEqual(lib.busyOnAccount([{ pid: 7, args: 'node som.js x' }], 'thebeatbox__', { envOf: () => ({ CAPTURE_ACCOUNTS: 'freelabelnet:80,thebeatbox__:38' }) }).length, 1)
   assert.deepEqual(lib.busyOnAccount([{ pid: 1, args: 'node daemon.js' }], 'thebeatbox__'), [])
@@ -241,6 +246,22 @@ test('collectCommentUsers keeps what the comment data says about each commenter,
   assert.deepEqual(users.get('jo.doe'), { fullName: 'Jo Doe', isVerified: false, isPrivate: true, userId: '12345' })
   assert.deepEqual(users.get('no_name'), { fullName: '', isVerified: true, isPrivate: undefined, userId: '' })
   assert.equal(users.has('handle_only'), false)
+  // What a live post actually sent (2026-12-10): id and verified, no name.
+  const live = lib.collectCommentUsers({ comments: [{ pk: '9', text: 'hi', user: { username: 'id_only', pk: '777', is_verified: false } }] }, new Map())
+  assert.deepEqual(live.get('id_only'), { fullName: '', isVerified: false, isPrivate: undefined, userId: '777' })
+  assert.deepEqual(lib.collectCommentUsers({ user: { username: 'pk_only', pk: '55' } }, new Map()).get('pk_only').userId, '55')
+})
+
+test('jsonBlobsFromHtml reads the comment data a page is served with, and only the blobs that matter', () => {
+  const html = '<html><script type="application/json" data-sjs>{"a":{"user":{"username":"in.page","pk":"1","is_verified":true}}}</script>' +
+    '<script type="application/json">{"no":"users"}</script><script type="application/json">{"username": broken</script>' +
+    '<script>var x = {"username":"not.json.script"}</script></html>'
+  const blobs = lib.jsonBlobsFromHtml(html)
+  assert.equal(blobs.length, 1)
+  const users = new Map()
+  for (const b of blobs) lib.collectCommentUsers(b, users)
+  assert.deepEqual([...users.keys()], ['in.page'])
+  assert.deepEqual(lib.jsonBlobsFromHtml(''), [])
 })
 
 // ── profile-visit queue ──
@@ -275,4 +296,55 @@ test('jitter stays within 60–140 % of the base and never under a second', () =
   assert.equal(lib.jitter(10000, () => 0), 6000)
   assert.equal(lib.jitter(10000, () => 1), 14000)
   assert.equal(lib.jitter(100, () => 0), 1000)
+})
+
+// ── the command itself (no browser is ever started by these) ──
+
+const { spawnSync } = require('child_process')
+const CLI = path.join(__dirname, '..', 'som', 'pages2scrape.js')
+const run = (args, env = {}) => spawnSync(process.execPath, [CLI, ...args], { encoding: 'utf8', env: { ...process.env, P2S_ACCOUNT: '', BROWSER_SESSION_FILE: '', ...env } })
+
+test('the command is in the repo (an update installs it) and explains itself without a browser', () => {
+  assert.ok(fs.existsSync(CLI), 'som/pages2scrape.js must be a committed file: the first one was local only and an update removed it')
+  const r = run(['--help'], { P2S_DATA_DIR: tmp() })
+  assert.equal(r.status, 0, r.stderr)
+  assert.match(r.stdout, /--scrape --max=10/)
+  assert.match(r.stdout, /--bios/)
+})
+
+test('the command refuses the restricted and the challenged account before it opens anything', () => {
+  for (const account of ['heyiris.io', '@thediscoverpage_']) {
+    for (const args of [[], ['--scrape'], ['--bios']]) {
+      const dir = tmp()
+      const r = run(args, { P2S_ACCOUNT: account, P2S_DATA_DIR: dir })
+      assert.equal(r.status, 1, `${account} ${args}`)
+      assert.match(r.stderr, /never used for scraping/)
+      assert.deepEqual(fs.readdirSync(dir), [])
+    }
+  }
+})
+
+test('the command stops with a plain message when the account has no saved login', () => {
+  const dir = tmp()
+  const r = run([], { P2S_ACCOUNT: 'spare_account_with_no_login', P2S_DATA_DIR: dir })
+  assert.equal(r.status, 1)
+  assert.match(r.stderr, /no saved login for @spare_account_with_no_login/)
+  assert.deepEqual(fs.readdirSync(dir), [])
+})
+
+test('--mark-done records posts in the ledger and keeps what is already there', () => {
+  const dir = tmp()
+  fs.writeFileSync(path.join(dir, 'pages2scrape-ledger.json'), JSON.stringify({ OLD1: { user: 'a', date: '11-18', status: 'skipped', reason: 'news outlet', at: 'x' } }))
+  const r = run(['--mark-done', 'NEW1', 'OLD1'], { P2S_DATA_DIR: dir })
+  assert.equal(r.status, 0, r.stderr)
+  const ledger = JSON.parse(fs.readFileSync(path.join(dir, 'pages2scrape-ledger.json'), 'utf8'))
+  assert.equal(ledger.NEW1.status, 'scraped')
+  assert.equal(ledger.OLD1.status, 'skipped')
+  assert.equal(ledger.OLD1.user, 'a')
+})
+
+test('an unknown option is refused, not ignored', () => {
+  const r = run(['--scrapee'], { P2S_DATA_DIR: tmp() })
+  assert.equal(r.status, 1)
+  assert.match(r.stderr, /unknown option/)
 })

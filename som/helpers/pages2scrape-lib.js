@@ -80,6 +80,20 @@ function parseBodies (text) {
   return out
 }
 
+/**
+ * The JSON documents a page was served with (<script type="application/json">…</script>). A post
+ * with few comments carries them here, in the page itself, and never requests them separately.
+ * Only blobs that mention `needle` are returned, parsed.
+ */
+function jsonBlobsFromHtml (html, needle = '"username"') {
+  const out = []
+  for (const m of String(html || '').matchAll(/<script type="application\/json"[^>]*>([\s\S]*?)<\/script>/g)) {
+    if (!m[1].includes(needle)) continue
+    try { out.push(JSON.parse(m[1])) } catch { /* not JSON: skip */ }
+  }
+  return out
+}
+
 // ── Classification ──────────────────────────────────────────────────
 
 // News outlets: their commenters are the general public, not our audience.
@@ -206,8 +220,8 @@ function parseArgs (argv) {
 
 // Processes that drive an Instagram browser from this directory.
 const SOM_PROC = /(?:^|[\s/])(?:som\.js|som-all\.js|pages2scrape\.js|capture-replies\.(?:sh|spec\.ts)|batch-with-login\.spec\.ts|leadgen-scraper\.spec\.ts|instagram-[a-z-]+\.spec\.ts|inbox-followup\.spec\.ts|post-run-send\.spec\.ts|recover-undeliverable\.(?:sh|spec\.ts)|send-approved-replies\.spec\.ts)(?:\s|$)/
-// These read or send for several accounts in one run, so they hold every account.
-const ALL_ACCOUNTS_PROC = /(?:som-all\.js|capture-replies\.(?:sh|spec\.ts))/
+// som-all works through every campaign's account in one run, so it holds every account.
+const ALL_ACCOUNTS_PROC = /som-all\.js/
 
 /** `ps -eo pid=,args=` → [{ pid, args }]. */
 function parsePs (psOut) {
@@ -229,6 +243,7 @@ function busyOnAccount (procs, account, { spare = [], envOf = () => null } = {})
     if (skip.has(p.pid) || !SOM_PROC.test(p.args)) continue
     if (/(?:^|\s)(?:\S*\/)?(?:grep|pgrep|rg|tail|less|cat|vim?|nano|code)\s/.test(p.args)) continue
     if (ALL_ACCOUNTS_PROC.test(p.args)) { out.push(p); continue }
+    // The reply capture names its accounts in CAPTURE_ACCOUNTS; with that unreadable it is unplaced, so busy.
     const named = (p.args.match(/(?:^|\s)(?:ig|IG|IG_ACCOUNT|P2S_ACCOUNT)=(\S+)/) || [])[1]
     const env = envOf(p.pid) || {}
     const known = [named, env.IG_ACCOUNT, env.P2S_ACCOUNT, ...String(env.CAPTURE_ACCOUNTS || '').split(',').map(s => s.split(':')[0])]
@@ -293,15 +308,17 @@ function parseScrapeOutput (out) {
 // ── Comment JSON (the cheap route) ──────────────────────────────────
 
 /**
- * Walk a comments payload and remember what it says about each user without any extra request:
- * full name, verified, private, numeric id. Map handle → { fullName, isVerified, isPrivate, userId }.
+ * Walk a comments payload and remember what it says about each user without any extra request.
+ * Measured 2026-12-10 on a live post: the comment data carries the numeric user id and the
+ * verified flag, NOT the full name, bio or follower count (those need the profile). full_name and
+ * is_private are still read when Instagram does send them. Map handle → { fullName, isVerified, isPrivate, userId }.
  * A later sighting fills gaps; it never blanks something already known.
  */
 function collectCommentUsers (payload, into) {
   if (!payload || typeof payload !== 'object') return into
   if (Array.isArray(payload)) { for (const v of payload) collectCommentUsers(v, into); return into }
   if (typeof payload.username === 'string' && payload.username &&
-      ('full_name' in payload || 'is_verified' in payload || 'is_private' in payload)) {
+      ('full_name' in payload || 'is_verified' in payload || 'is_private' in payload || 'pk' in payload)) {
     const key = normHandle(payload.username)
     const prev = into.get(key) || {}
     const id = payload.pk || payload.id || payload.pk_id
@@ -352,7 +369,7 @@ function jitter (baseMs, rand = Math.random) {
 
 module.exports = {
   NEVER_ACCOUNTS, DEFAULT_ACCOUNT, BIOS_DEFAULT, BIOS_CEILING,
-  normHandle, accountRefusal, parseShareUrl, shareDate, collectShares, parseBodies,
+  normHandle, accountRefusal, parseShareUrl, shareDate, collectShares, parseBodies, jsonBlobsFromHtml,
   loadLists, classify, loadJson, saveJson, newPosts, ledgerEntry, plan, parseArgs,
   parsePs, busyOnAccount, stopSignal, viewerUsernameFromHtml, parseScrapeOutput,
   collectCommentUsers, queueFromProgress, nextBios, jitter,

@@ -210,13 +210,23 @@ async function api (method, urlPath, tok, body) {
   return { ok: r.ok, status: r.status, json }
 }
 
+// One profile, read the cheapest way that works. Measured on this machine: Instagram's profile
+// endpoint answers 404 for real profiles (every SOM run since 2026-11 fell through to the page's
+// description), so a 404 there says nothing about the profile. Order: the endpoint, the profile
+// data the page itself is served with, the page description. "Gone" is only what the page says is gone.
 async function readProfile (page, handle) {
+  let docHtml = ''
+  const onDoc = async (r) => {
+    try { if (r.request().resourceType() === 'document' && r.url().toLowerCase().includes(`/${handle.toLowerCase()}`)) docHtml = await r.text() } catch { /* no body */ }
+  }
+  page.on('response', onDoc)
   await page.goto(`https://www.instagram.com/${handle}/`, { waitUntil: 'domcontentloaded', timeout: 45000 })
   await page.waitForTimeout(lib.jitter(3500))
+  page.off('response', onDoc)
   mustBeServing(page)
   await page.mouse.wheel(0, 300 + Math.floor(Math.random() * 500))
   await page.waitForTimeout(lib.jitter(1500))
-  // The request the profile page itself makes, with the page's own session.
+
   const res = await page.evaluate(async (u) => {
     try {
       const r = await fetch(`/api/v1/users/web_profile_info/?username=${encodeURIComponent(u)}`, {
@@ -227,20 +237,38 @@ async function readProfile (page, handle) {
       return { status: r.status, body }
     } catch (e) { return { status: 0, body: null } }
   }, handle).catch(() => ({ status: 0, body: null }))
-  if (res.status === 404) return { missing: true }
-  mustBeServing(page, { status: res.status, body: res.body })
-  const stats = igParse.fromWebProfileInfo(res.body)
-  if (stats) return { stats, user: res.body.data.user }
-  // No JSON: the page's own description still carries the counts and, often, the bio.
-  const desc = await page.evaluate(() =>
-    document.querySelector('meta[name="description"]')?.getAttribute('content') ||
-    document.querySelector('meta[property="og:description"]')?.getAttribute('content') || '').catch(() => '')
-  const meta = igParse.fromMetaDescription(desc)
-  if (!meta) return { unreadable: true }
-  return {
-    stats: { ...meta, username: handle, isVerified: undefined, isPrivate: undefined, isBusiness: undefined, externalUrl: '', category: '', city: null },
-    user: null,
+  if (res.status !== 404) mustBeServing(page, { status: res.status, body: res.body })
+
+  const dom = await page.evaluate(() => {
+    const link = document.querySelector('header a[href*="l.instagram.com"]') || document.querySelector('header a[rel~="me"]')
+    const text = document.body ? document.body.innerText || '' : ''
+    return {
+      gone: /Sorry, this page isn't available|Page Not Found|Profile isn't available/i.test(document.title + ' ' + text.slice(0, 4000)),
+      link: link ? link.getAttribute('href') || '' : '',
+      desc: document.querySelector('meta[name="description"]')?.getAttribute('content') ||
+        document.querySelector('meta[property="og:description"]')?.getAttribute('content') || '',
+    }
+  }).catch(() => ({ gone: false, link: '', desc: '' }))
+
+  let via = 'api'
+  let user = null
+  let stats = igParse.fromWebProfileInfo(res.body)
+  if (stats) user = res.body.data.user
+  if (!stats) {
+    user = bio.normalizeProfileUser(bio.findProfileUser(lib.jsonBlobsFromHtml(docHtml, '"biography"'), handle))
+    stats = user ? igParse.fromWebProfileInfo({ data: { user } }) : null
+    if (stats) { via = 'page'; stats.source = 'page' }
   }
+  if (!stats) {
+    const meta = igParse.fromMetaDescription(dom.desc)
+    if (meta) {
+      via = 'meta'; user = null
+      stats = { ...meta, username: handle, isVerified: undefined, isPrivate: undefined, isBusiness: undefined, externalUrl: '', category: '', city: null }
+    }
+  }
+  if (!stats) return dom.gone ? { missing: true } : { unreadable: true, apiStatus: res.status }
+  if (!stats.externalUrl && dom.link) stats.externalUrl = bio.unwrapInstagramLink(new URL(dom.link, 'https://www.instagram.com').toString())
+  return { stats, user, via }
 }
 
 // Leads from posts scraped before the queue existed (or whose run died after creating them): every
@@ -268,42 +296,53 @@ async function biosPass (max, tok) {
   const pending = Object.values(queue).filter(v => v && v.status === 'pending').length
   console.log(`\nProfile pass as @${ACCOUNT}: ${todo.length} of ${pending} queued profile(s) this run`)
   if (todo.length === 0) return
-  const tally = { read: 0, private: 0, missing: 0, failed: 0, bio: 0, link: 0, email: 0, email_in_bio: 0, phone: 0, website: 0, category: 0, wrote_email: 0, wrote_phone: 0, wrote_website: 0, from_api: 0 }
+  const tally = { read: 0, private: 0, missing: 0, failed: 0, bio: 0, link: 0, email: 0, email_in_bio: 0, phone: 0, website: 0, category: 0, followers: 0, wrote_email: 0, wrote_phone: 0, wrote_website: 0, api: 0, page: 0, meta: 0 }
   const { browser, page } = await openBrowser()
   let stopped = ''
-  let misses = 0
+  let empty = []                                  // profiles in a row that gave nothing
   try {
     await page.goto('https://www.instagram.com/', { waitUntil: 'domcontentloaded', timeout: 45000 })
     await page.waitForTimeout(lib.jitter(4000))
     mustBeServing(page)
     for (let i = 0; i < todo.length; i++) {
       const item = todo[i]
+      const at = `[${i + 1}/${todo.length}]`
       const mark = (status, extra = {}) => { queue[item.handle] = { ...queue[item.handle], status, ...extra, at: new Date().toISOString() }; lib.saveJson(BIOS, queue) }
+      // The same pause after every profile, whatever came back: a miss is still a page view.
+      if (i > 0) {
+        await sleep(lib.jitter(9000))
+        if (i % 10 === 0) await sleep(lib.jitter(30000))
+      }
       const got = await readProfile(page, item.handle)
-      if (got.missing) { tally.missing++; mark('notfound'); console.log(`  [${i + 1}/${todo.length}] gone`); continue }
-      if (got.unreadable) {
-        tally.failed++; mark('failed', { error: 'profile could not be read' }); console.log(`  [${i + 1}/${todo.length}] not readable`)
-        if (++misses >= 3) { stopped = 'three profiles in a row could not be read'; break }
+      if (got.missing || got.unreadable) {
+        if (got.missing) { tally.missing++; mark('notfound'); console.log(`  ${at} the page says this profile is gone`) } else {
+          tally.failed++; mark('failed', { error: `profile could not be read (endpoint HTTP ${got.apiStatus})` }); console.log(`  ${at} not readable (endpoint HTTP ${got.apiStatus})`)
+        }
+        empty.push(item.handle)
+        if (empty.length >= 3) {
+          // Three in a row is the reader or the account, not three profiles. Put them back and stop.
+          for (const h of empty) { queue[h] = { ...queue[h], status: 'pending' }; delete queue[h].error }
+          lib.saveJson(BIOS, queue)
+          tally.missing = 0; tally.failed = Math.max(0, tally.failed - empty.length)
+          stopped = 'three profiles in a row gave nothing, so nothing more was opened (they are back in the queue)'
+          break
+        }
         continue
       }
-      misses = 0
+      empty = []
       const lead = await api('GET', `/leads/${item.lead_id}`, tok)
-      if (!lead.ok) { tally.failed++; mark('failed', { error: `lead GET ${lead.status}` }); console.log(`  [${i + 1}/${todo.length}] lead #${item.lead_id}: HTTP ${lead.status}`); continue }
+      if (!lead.ok) { tally.failed++; mark('failed', { error: `lead GET ${lead.status}` }); console.log(`  ${at} lead #${item.lead_id}: HTTP ${lead.status}`); continue }
       const { body, found } = bio.bioLeadUpdate(got.stats, got.user, (lead.json && lead.json.data) || {})
       const put = await api('PUT', `/leads/${item.lead_id}`, tok, body)
-      if (!put.ok) { tally.failed++; mark('failed', { error: `lead PUT ${put.status}` }); console.log(`  [${i + 1}/${todo.length}] lead #${item.lead_id}: save failed (HTTP ${put.status})`); continue }
+      if (!put.ok) { tally.failed++; mark('failed', { error: `lead PUT ${put.status}` }); console.log(`  ${at} lead #${item.lead_id}: save failed (HTTP ${put.status})`); continue }
       tally.read++
-      if (got.user) tally.from_api++
+      tally[got.via]++
       if (got.stats.isPrivate) tally.private++
-      for (const k of ['bio', 'link', 'email', 'email_in_bio', 'phone', 'website', 'category', 'wrote_email', 'wrote_phone', 'wrote_website']) if (found[k]) tally[k]++
-      mark(got.stats.isPrivate ? 'private' : 'done', { found })
+      for (const k of ['bio', 'link', 'email', 'email_in_bio', 'phone', 'website', 'category', 'followers', 'wrote_email', 'wrote_phone', 'wrote_website']) if (found[k]) tally[k]++
+      mark(got.stats.isPrivate ? 'private' : 'done', { found, via: got.via })
       // Counts only on screen: who published what is on the lead, not in a terminal log.
-      console.log(`  [${i + 1}/${todo.length}] lead #${item.lead_id} saved` +
+      console.log(`  ${at} lead #${item.lead_id} saved (${got.via})` +
         `${found.bio ? ' · bio' : ''}${found.link ? ' · link' : ''}${found.email ? ' · email' : ''}${found.phone ? ' · phone' : ''}`)
-      if (i < todo.length - 1) {
-        await sleep(lib.jitter(9000))
-        if ((i + 1) % 10 === 0) await sleep(lib.jitter(30000))
-      }
     }
   } catch (e) {
     if (!(e instanceof Stop)) throw e
@@ -311,8 +350,8 @@ async function biosPass (max, tok) {
   } finally {
     await browser.close()
   }
-  console.log(`\nProfiles read: ${tally.read} (${tally.from_api} from Instagram's profile data) · private ${tally.private} · gone ${tally.missing} · failed ${tally.failed}`)
-  console.log(`Published on the profile: bio ${tally.bio} · link in bio ${tally.link} · category ${tally.category} · email ${tally.email} (${tally.email_in_bio} written in the bio) · phone ${tally.phone} · website ${tally.website}`)
+  console.log(`\nProfiles read: ${tally.read} (profile endpoint ${tally.api} · page data ${tally.page} · page description ${tally.meta}) · private ${tally.private} · gone ${tally.missing} · failed ${tally.failed}`)
+  console.log(`Published on the profile: follower count ${tally.followers} · bio ${tally.bio} · link in bio ${tally.link} · category ${tally.category} · email ${tally.email} (${tally.email_in_bio} written in the bio) · phone ${tally.phone} · website ${tally.website}`)
   console.log(`Saved to empty lead fields: email ${tally.wrote_email} · phone ${tally.wrote_phone} · website ${tally.wrote_website}`)
   if (stopped) throw new Stop(stopped)
 }

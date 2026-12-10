@@ -147,3 +147,47 @@ test('bioLeadUpdate skips a phone the lead field cannot hold rather than cutting
   const r = bio.bioLeadUpdate(igParse.fromWebProfileInfo({ data: { user: long } }), long, {}, NOW)
   if ('phone' in r.body) assert.ok(r.body.phone.length <= 20)
 })
+
+// ── the profile data a page is served with, and the description-only route ──
+
+test('findProfileUser picks this profile out of the page data, not a suggested account or the viewer', () => {
+  const payloads = [{ require: [[{ viewer: { username: 'viewer.account', biography: 'me' } }]] }, { data: {
+    user: { username: 'Sample.Maker', biography: 'short', follower_count: 12 },
+    profile: { username: 'sample.maker', biography: 'Automation · hello@example.com', follower_count: 12400, following_count: 310, media_count: 88, full_name: 'Sample Maker', category: 'Entrepreneur', is_business: true, external_url: 'https://example.com/links' },
+    related: [{ username: 'someone.else', biography: 'other@example.com', follower_count: 5 }],
+    mention: { username: 'sample.maker' },
+  } }]
+  const user = bio.findProfileUser(payloads, '@sample.maker')
+  assert.equal(user.full_name, 'Sample Maker')
+  assert.equal(bio.findProfileUser(payloads, 'nobody.here'), null)
+  assert.equal(bio.findProfileUser([], 'sample.maker'), null)
+
+  const stats = igParse.fromWebProfileInfo({ data: { user: bio.normalizeProfileUser(user) } })
+  assert.deepEqual([stats.followers, stats.following, stats.posts, stats.category, stats.isBusiness], [12400, 310, 88, 'Entrepreneur', true])
+  const { body } = bio.bioLeadUpdate(stats, bio.normalizeProfileUser(user), { name: '@sample.maker' }, NOW)
+  assert.equal(body.email, 'hello@example.com')
+  assert.equal(body.website, 'https://example.com/links')
+})
+
+test('normalizeProfileUser invents nothing: a count the page did not send stays unknown', () => {
+  const u = bio.normalizeProfileUser({ username: 'x', biography: '' })
+  assert.equal(u.edge_followed_by, undefined)
+  assert.equal(igParse.fromWebProfileInfo({ data: { user: u } }).followers, null)
+  assert.equal(bio.normalizeProfileUser(null), null)
+  assert.deepEqual(bio.normalizeProfileUser({ username: 'x', edge_followed_by: { count: 7 }, follower_count: 9 }).edge_followed_by, { count: 7 })
+})
+
+test('a profile read from the page description alone still gives the bio, its contacts and the counts', () => {
+  const meta = igParse.fromMetaDescription('2,410 Followers, 180 Following, 64 Posts - Sample Maker (@sample.maker) on Instagram: "Beats & mixing. Bookings: studio@example.com · example.io/book"')
+  const stats = { ...meta, username: 'sample.maker', isVerified: undefined, isPrivate: undefined, isBusiness: undefined, externalUrl: 'https://example.net/links', category: '', city: null }
+  const { body, found } = bio.bioLeadUpdate(stats, null, { name: '@sample.maker' }, NOW)
+  assert.equal(body.email, 'studio@example.com')
+  assert.equal(body.custom_fields.email_source, 'instagram_bio')
+  assert.equal(body.website, 'https://example.net/links')
+  assert.equal(body.custom_fields.website_source, 'instagram_bio_link')
+  assert.equal(body.name, 'Sample Maker')
+  assert.equal(body.custom_fields.ig_followers, 2410)
+  assert.equal(body.custom_fields.ig_stats_source, 'meta')
+  for (const k of ['ig_verified', 'ig_private', 'ig_business', 'ig_category', 'ig_user_id', 'ig_contact_email']) assert.equal(k in body.custom_fields, false, k)
+  assert.deepEqual([found.bio, found.link, found.email, found.followers, found.category], [true, true, true, true, false])
+})

@@ -22,17 +22,19 @@ export class InstagramCommentsProvider extends BaseDiscoveryProvider {
     const seen = new Set<string>();
     const profiles: DiscoveredProfile[] = [];
 
-    // What Instagram's own comment data says about each commenter (#196154): full name, verified,
-    // private, numeric id. The page loads it anyway, so reading it costs no request and no profile
-    // visit. The DOM below still decides WHO commented; this only fills in what it cannot show.
+    // What Instagram's own comment data says about each commenter (#196154): the numeric user id
+    // and the verified flag (measured 2026-12-10; it does not carry the name or the bio). The page
+    // loads it anyway, in the document for the first comments and in later requests for the rest,
+    // so reading it costs no request and no profile visit. The DOM below still decides WHO commented.
     const commentUsers = new Map<string, { fullName: string; isVerified?: boolean; isPrivate?: boolean; userId: string }>();
     const onResponse = async (res: any) => {
       try {
         const type = res.request().resourceType();
-        if (type !== 'xhr' && type !== 'fetch') return;
+        if (type !== 'xhr' && type !== 'fetch' && type !== 'document') return;
         const body = await res.text();
         if (!body.includes('"username"')) return;
-        for (const payload of p2s.parseBodies(body)) p2s.collectCommentUsers(payload, commentUsers);
+        const payloads = type === 'document' ? p2s.jsonBlobsFromHtml(body) : p2s.parseBodies(body);
+        for (const payload of payloads) p2s.collectCommentUsers(payload, commentUsers);
       } catch { /* a response we cannot read adds nothing */ }
     };
     page.on('response', onResponse);
@@ -315,11 +317,12 @@ export class InstagramCommentsProvider extends BaseDiscoveryProvider {
     }
 
     page.off('response', onResponse);
-    let named = 0;
+    let known = 0;
     for (const p of profiles) {
       const u = commentUsers.get(p.username.toLowerCase());
       if (!u) continue;
-      if (u.fullName) { p.displayName = u.fullName; named++; }
+      known++;
+      if (u.fullName) p.displayName = u.fullName;
       p.rawMetadata = {
         ...p.rawMetadata,
         ...(u.fullName ? { fullName: u.fullName } : {}),
@@ -328,7 +331,7 @@ export class InstagramCommentsProvider extends BaseDiscoveryProvider {
         ...(u.userId ? { userId: u.userId } : {}),
       };
     }
-    console.log(`    Comment data named ${named} of ${profiles.length} commenters without a profile visit`);
+    console.log(`    Comment data covered ${known} of ${profiles.length} commenters (user id, verified) without a profile visit`);
 
     return {
       profiles: profiles.slice(0, config.limit),
