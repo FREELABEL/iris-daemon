@@ -204,5 +204,6 @@ it('a sandbox outranks CI for CPU, and is still capped (#196069)', () => {
   const args = mh.runArgs('iris-m-t', 'img', 'small', '/tmp/env')
   const at = (f) => args[args.indexOf(f) + 1]
   assert.strictEqual(at('--cpu-shares'), '102400')
+  assert.strictEqual(at('--cgroup-parent'), 'machines.slice')
   assert.ok(args.includes('--cpus'))
 })
