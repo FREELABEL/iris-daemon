@@ -5,6 +5,8 @@ import {
   DiscoveryConfig,
   DiscoveryResult,
   dismissInstagramPopups, keepDiscovered } from './base-provider';
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const p2s = require('../pages2scrape-lib');
 
 export class InstagramCommentsProvider extends BaseDiscoveryProvider {
   readonly platform = 'instagram';
@@ -19,6 +21,21 @@ export class InstagramCommentsProvider extends BaseDiscoveryProvider {
     const start = Date.now();
     const seen = new Set<string>();
     const profiles: DiscoveredProfile[] = [];
+
+    // What Instagram's own comment data says about each commenter (#196154): full name, verified,
+    // private, numeric id. The page loads it anyway, so reading it costs no request and no profile
+    // visit. The DOM below still decides WHO commented; this only fills in what it cannot show.
+    const commentUsers = new Map<string, { fullName: string; isVerified?: boolean; isPrivate?: boolean; userId: string }>();
+    const onResponse = async (res: any) => {
+      try {
+        const type = res.request().resourceType();
+        if (type !== 'xhr' && type !== 'fetch') return;
+        const body = await res.text();
+        if (!body.includes('"username"')) return;
+        for (const payload of p2s.parseBodies(body)) p2s.collectCommentUsers(payload, commentUsers);
+      } catch { /* a response we cannot read adds nothing */ }
+    };
+    page.on('response', onResponse);
 
     // Step 1: Resolve post URL
     let postUrl = config.targetUrl;
@@ -296,6 +313,22 @@ export class InstagramCommentsProvider extends BaseDiscoveryProvider {
       console.log(`    Returning ${profiles.length} profiles collected before interruption`);
       errors.push(`Interrupted: ${err.message?.substring(0, 100)}`);
     }
+
+    page.off('response', onResponse);
+    let named = 0;
+    for (const p of profiles) {
+      const u = commentUsers.get(p.username.toLowerCase());
+      if (!u) continue;
+      if (u.fullName) { p.displayName = u.fullName; named++; }
+      p.rawMetadata = {
+        ...p.rawMetadata,
+        ...(u.fullName ? { fullName: u.fullName } : {}),
+        ...(typeof u.isVerified === 'boolean' ? { isVerified: u.isVerified } : {}),
+        ...(typeof u.isPrivate === 'boolean' ? { isPrivate: u.isPrivate } : {}),
+        ...(u.userId ? { userId: u.userId } : {}),
+      };
+    }
+    console.log(`    Comment data named ${named} of ${profiles.length} commenters without a profile visit`);
 
     return {
       profiles: profiles.slice(0, config.limit),
