@@ -145,6 +145,9 @@ function runArgs (name, image, size, envFile, encryptedDataPath = null, attestat
     'run', '-d', '--name', name, '--hostname', name,
     '--restart', 'unless-stopped',
     '--cpus', s.cpus, '--memory', s.memory, '--memory-swap', s.memory, '--pids-limit', '512',
+    // #196069: CI shares this host. A sandbox outranks every CI container for the CPU it is allowed
+    // (--cpus still caps it), so a full CI run cannot starve a customer's machine. Default is 1024.
+    '--cpu-shares', '102400',
     '--log-opt', 'max-size=10m', '--log-opt', 'max-file=3',
     '--network', NETWORK,
     '--cap-add', 'NET_ADMIN',
