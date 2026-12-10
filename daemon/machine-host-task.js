@@ -139,6 +139,8 @@ function cleanEnv (env) {
   return out
 }
 
+const MACHINE_SLICE = process.env.IRIS_MACHINE_CGROUP_PARENT || 'machines.slice'
+
 function runArgs (name, image, size, envFile, encryptedDataPath = null, attestation = null) {
   const s = SIZES[size]
   return [
@@ -148,6 +150,10 @@ function runArgs (name, image, size, envFile, encryptedDataPath = null, attestat
     // #196069: CI shares this host. A sandbox outranks every CI container for the CPU it is allowed
     // (--cpus still caps it), so a full CI run cannot starve a customer's machine. Default is 1024.
     '--cpu-shares', '102400',
+    // #196069: its own systemd slice, never the host's default. A host that hard-caps CI points
+    // Docker's default cgroup-parent at ci.slice; without this a customer's machine would land
+    // under CI's cap. systemd creates the slice if the host has not defined it.
+    '--cgroup-parent', MACHINE_SLICE,
     '--log-opt', 'max-size=10m', '--log-opt', 'max-file=3',
     '--network', NETWORK,
     '--cap-add', 'NET_ADMIN',
