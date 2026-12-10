@@ -96,6 +96,21 @@ describe('the pin', () => {
     assert.ok(args.includes('--detach-restart'))
     assert.ok(!args.includes('--force'))
   })
+  test('--force is passed for an adoption and ONLY for an adoption', () => {
+    const args = au.updateArgs(pinB, { adopt: true })
+    assert.ok(args.includes('--force'))
+    assert.ok(args.includes('--detach-restart'))
+    assert.equal(args[args.indexOf('--ref') + 1], B, 'the pinned commit, never a branch')
+    assert.equal(args[args.indexOf('--expect-sha256') + 1], SUM)
+    assert.ok(!au.updateArgs(pinB, { adopt: false }).includes('--force'))
+    assert.ok(!au.updateArgs(pinB, {}).includes('--force'))
+  })
+  test('a CLI that cannot adopt (no --force, or no --detach-restart) is detected, and says what is missing', () => {
+    assert.deepEqual(au.cliAdoptMissing('--expect-sha256 --force --detach-restart'), [])
+    assert.deepEqual(au.cliAdoptMissing('--expect-sha256 --detach-restart'), ['--force'])
+    assert.deepEqual(au.cliAdoptMissing('--expect-sha256 --force'), ['--detach-restart'])
+    assert.equal(au.cliAdoptMissing('').length, 3)
+  })
   test('an old CLI that cannot verify the checksum is detected', () => {
     assert.equal(au.cliCanVerify('--ref ... --dry-run'), false)
     assert.equal(au.cliCanVerify('--expect-sha256  sha256 the tarball must have'), true)
@@ -107,7 +122,35 @@ describe('decide', () => {
   test('updates when behind and idle', () => assert.equal(au.decide(base).action, 'update'))
   test('off', () => assert.equal(au.decide({ ...base, enabled: false }).result, 'off'))
   test('a git checkout (developer machine) is left alone', () => assert.equal(au.decide({ ...base, install: { ...okInstall, git: true } }).action, 'skip'))
-  test('no manifest → skip, never --force', () => assert.match(au.decide({ ...base, install: { ...okInstall, manifest: false } }).reason, /manifest/))
+  // #196152 (ADR-01): a manifest-less install used to be skipped for good ("run it once by hand").
+  const bare = { ...okInstall, manifest: false }
+  test('no manifest → ADOPT (not skip), to the pin', () => {
+    const d = au.decide({ ...base, install: bare, runningCommit: null, platform: 'linux' })
+    assert.equal(d.action, 'adopt')
+    assert.match(d.reason, /bridge\.prev/)
+    assert.equal(au.decide({ ...base, install: bare, runningCommit: null, platform: 'darwin' }).action, 'adopt')
+  })
+  test('no manifest: a commit can never be "up to date" — nothing records which one it is', () => {
+    assert.equal(au.decide({ ...base, install: bare, runningCommit: B, platform: 'linux' }).action, 'adopt')
+  })
+  test('no manifest: every other guard still wins — off, git checkout, not the bridge, hold, busy, a commit that failed here', () => {
+    const b = { ...base, install: bare, runningCommit: null, platform: 'linux' }
+    assert.equal(au.decide({ ...b, enabled: false }).result, 'off')
+    assert.equal(au.decide({ ...b, install: { ...bare, git: true } }).action, 'skip')
+    assert.equal(au.decide({ ...b, install: { ...bare, runsFromBridge: false } }).action, 'skip')
+    assert.equal(au.decide({ ...b, pin: { ...pinB, hold: true } }).result, 'held')
+    assert.equal(au.decide({ ...b, busy: '1 task(s) running or queued' }).action, 'busy')
+    assert.equal(au.decide({ ...b, bad: { [B]: { status: 'rolled-back', permanent: true } } }).action, 'skip')
+  })
+  test('no manifest on Windows → unsupported, said plainly, never attempted', () => {
+    const d = au.decide({ ...base, install: bare, runningCommit: null, platform: 'win32' })
+    assert.equal(d.action, 'skip')
+    assert.equal(d.result, 'unsupported')
+    assert.match(d.reason, /Windows/)
+  })
+  test('an install WITH a manifest is never an adoption, on any OS', () => {
+    for (const platform of ['linux', 'darwin', 'win32']) assert.equal(au.decide({ ...base, platform }).action, 'update')
+  })
   test('held pin', () => assert.equal(au.decide({ ...base, pin: { ...pinB, hold: true } }).result, 'held'))
   test('up to date', () => assert.equal(au.decide({ ...base, runningCommit: B }).result, 'up-to-date'))
   test('busy', () => assert.equal(au.decide({ ...base, busy: '1 task(s) running or queued' }).action, 'busy'))
@@ -179,6 +222,7 @@ describe('AutoUpdater (fakes)', () => {
       readConfig: () => over.config || {},
       runningCommit: () => over.running || A,
       install: () => over.install || okInstall,
+      platform: over.platform || 'linux',
       busy: () => over.busy || null,
       fetchPin: over.fetchPin || (async () => pinB),
       findIris: () => 'C:\\Users\\First Last\\.iris\\bin\\iris.exe',
@@ -266,5 +310,147 @@ describe('AutoUpdater (fakes)', () => {
     const { u, calls } = make({ running: B })
     assert.equal((await u.check()).result, 'up-to-date')
     assert.equal(calls.length, 0)
+  })
+
+  // ─── #196152: adopting an install that has no manifest ─────────────────────────────────────
+  const bare = { git: false, manifest: false, runsFromBridge: true }
+  const FULL_HELP = '--expect-sha256 --force --detach-restart'
+  const realCalls = (calls) => calls.filter((c) => !c.args.includes('--help'))
+
+  test('no manifest → the one updater, at the pin, WITH --force; recorded as an adoption in flight', async () => {
+    const { u, calls, paths } = make({ install: bare, running: null, help: FULL_HELP })
+    const r = await u.check()
+    assert.equal(r.result, 'updating')
+    const upd = realCalls(calls)
+    assert.equal(upd.length, 1)
+    assert.deepEqual(upd[0].args.slice(0, 4), ['daemon', 'update', '--ref', B])
+    assert.equal(upd[0].args[upd[0].args.indexOf('--expect-sha256') + 1], SUM)
+    assert.ok(upd[0].args.includes('--force'))
+    assert.ok(upd[0].args.includes('--detach-restart'))
+    const st = JSON.parse(fs.readFileSync(paths.state, 'utf8'))
+    assert.equal(st.inflight.adopt, true)
+    assert.equal(st.inflight.to, B)
+    assert.equal(u.report().install, 'none')
+  })
+
+  test('adoption verified by the helper → reported as `adopted` (not `updated`), and it stays on record', async () => {
+    const first = make({ install: bare, running: null, help: FULL_HELP })
+    await first.u.check()
+    fs.writeFileSync(first.paths.last, JSON.stringify({ ok: true, status: 'updated', from: null, to: B, at: '2026-12-02T12:01:10Z' }))
+    const second = make({ paths: first.paths, running: B })
+    second.u.start()
+    const rep = second.u.report()
+    assert.equal(rep.result, 'adopted')
+    assert.equal(rep.from, null)
+    assert.equal(rep.to, B)
+    assert.equal(rep.adopted_to, B)
+    assert.equal(rep.adopted_at, '2026-12-02T12:01:10Z')
+    assert.equal(rep.install, 'manifest')
+    assert.equal(au.describe(JSON.parse(fs.readFileSync(first.paths.state, 'utf8'))), `adopted unknown → ${B.slice(0, 7)}`)
+    // The next check is an ordinary one: up to date, nothing run, and the adoption is still on record.
+    assert.equal((await second.u.check()).result, 'up-to-date')
+    assert.equal(second.calls.length, 0)
+    assert.equal(second.u.report().adopted_to, B)
+  })
+
+  test('an ordinary update is still `updated`, with no adoption on record', async () => {
+    const first = make()
+    await first.u.check()
+    fs.writeFileSync(first.paths.last, JSON.stringify({ ok: true, status: 'updated', from: A, to: B, at: '2026-12-02T12:01:10Z' }))
+    const second = make({ paths: first.paths, running: B })
+    second.u.start()
+    assert.equal(second.u.report().result, 'updated')
+    assert.equal(second.u.report().adopted_at, null)
+  })
+
+  test('an adoption that rolled back is not retried for that commit — and is retried when the pin moves', async () => {
+    const first = make({ install: bare, running: null, help: FULL_HELP })
+    await first.u.check()
+    fs.writeFileSync(first.paths.last, JSON.stringify({ ok: false, status: 'rolled-back', from: null, to: B, detail: 'it never answered /health', at: '2026-12-02T12:01:10Z' }))
+    const second = make({ paths: first.paths, install: bare, running: null, help: FULL_HELP })
+    second.u.start()
+    assert.equal(second.u.report().result, 'rolled-back')
+    assert.equal(second.u.report().adopted_at, null)
+    const r = await second.u.check()
+    assert.equal(r.result, 'skipped')
+    assert.equal(second.calls.length, 0, 'the CLI is not asked again for the commit that rolled back')
+    const C = 'd'.repeat(40)
+    const third = make({ paths: first.paths, install: bare, running: null, help: FULL_HELP, fetchPin: async () => ({ ...pinB, commit: C }) })
+    assert.equal((await third.u.check()).result, 'updating')
+    const upd = realCalls(third.calls)
+    assert.equal(upd[0].args[upd[0].args.indexOf('--ref') + 1], C)
+    assert.ok(upd[0].args.includes('--force'))
+  })
+
+  test('manifest + local edits → never forced: the CLI says blocked, it is recorded, and no call ever carries --force', async () => {
+    const blocked = () => ({ code: 1, stdout: JSON.stringify({ ok: false, status: 'blocked', from: A, to: B, detail: 'the current install has local changes' }), stderr: '' })
+    const first = make({ help: FULL_HELP, cli: blocked })
+    const r = await first.u.check()
+    assert.equal(r.result, 'blocked')
+    assert.equal(first.u.report().adopt_blocked, null, 'local edits are not an adoption problem')
+    const second = make({ paths: first.paths, help: FULL_HELP, cli: blocked })
+    await second.u.check()
+    for (const c of [...first.calls, ...second.calls]) assert.ok(!c.args.includes('--force'), `--force in ${c.args.join(' ')}`)
+    assert.equal(realCalls(first.calls).length, 1)
+  })
+
+  test('no manifest + a CLI too old to adopt → nothing is run, and the reason is reported', async () => {
+    for (const help of ['--expect-sha256 --detach-restart', '--expect-sha256 --force', '--force --detach-restart']) {
+      const { u, calls } = make({ install: bare, running: null, help })
+      const r = await u.check()
+      assert.equal(r.result, 'error')
+      assert.match(r.reason, /CLI too old/)
+      assert.equal(realCalls(calls).length, 0, `updated through a CLI whose help is "${help}"`)
+      const rep = u.report()
+      assert.equal(rep.install, 'none')
+      assert.match(rep.adopt_blocked, /CLI too old/)
+    }
+  })
+
+  test('no manifest on Windows → `unsupported` with the reason, the CLI never touched', async () => {
+    const { u, calls } = make({ install: bare, running: null, help: FULL_HELP, platform: 'win32' })
+    const r = await u.check()
+    assert.equal(r.result, 'unsupported')
+    assert.equal(calls.length, 0)
+    const rep = u.report()
+    assert.equal(rep.result, 'unsupported')
+    assert.equal(rep.install, 'none')
+    assert.match(rep.adopt_blocked, /Windows/)
+    assert.match(au.describe({ last: { result: rep.result, detail: rep.detail } }), /^unsupported: Windows/)
+  })
+
+  test('no manifest: opt-out, a held pin and a busy machine still skip — nothing is run', async () => {
+    const off = make({ install: bare, running: null, help: FULL_HELP, config: { daemon_auto_update: false } })
+    assert.equal((await off.u.check()).result, 'off')
+    assert.equal(off.calls.length, 0)
+    assert.equal(off.u.report().install, 'none', 'an opted-out manifest-less machine is still visible as one')
+    const held = make({ install: bare, running: null, help: FULL_HELP, fetchPin: async () => ({ ...pinB, hold: true }) })
+    assert.equal((await held.u.check()).result, 'held')
+    assert.equal(held.calls.length, 0)
+    const busy = make({ install: bare, running: null, help: FULL_HELP, busy: 'a session is mid-turn (claude)' })
+    const r = await busy.u.check()
+    assert.equal(r.result, 'busy')
+    assert.equal(busy.calls.length, 0)
+    assert.ok(r.delayMs >= 15 * MIN && r.delayMs < 21 * MIN)
+  })
+})
+
+describe('installFacts', () => {
+  const bridge = () => fs.mkdtempSync(path.join(os.tmpdir(), 'iris bridge '))
+  test('a plain copy has no manifest; a real manifest counts; an unreadable one does not', () => {
+    const dir = bridge()
+    assert.equal(au.installFacts(dir, dir).manifest, false)
+    assert.equal(au.installKind(au.installFacts(dir, dir)), 'none')
+    fs.writeFileSync(path.join(dir, '.iris-daemon-version.json'), '{"schema":1,"commit":"' + A + '"')
+    assert.equal(au.installFacts(dir, dir).manifest, false, 'truncated JSON is not a manifest')
+    fs.writeFileSync(path.join(dir, '.iris-daemon-version.json'), JSON.stringify({ schema: 1, commit: A, files: {} }))
+    const f = au.installFacts(dir, dir)
+    assert.deepEqual(f, { git: false, manifest: true, runsFromBridge: true })
+    assert.equal(au.installKind(f), 'manifest')
+  })
+  test('a git checkout is a git checkout, manifest or not', () => {
+    const dir = bridge()
+    fs.mkdirSync(path.join(dir, '.git'))
+    assert.equal(au.installKind(au.installFacts(dir, dir)), 'git')
   })
 })
