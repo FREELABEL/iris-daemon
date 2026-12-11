@@ -25,7 +25,7 @@ RUN test -f daemon.js && test -f daemon/phone-endpoint.js && node --check daemon
 # ── the IRIS CLI release binary, checksum-verified ──
 FROM ${NODE_IMAGE} AS cli
 ARG TARGETARCH
-ARG IRIS_VERSION=1.5.98
+ARG IRIS_VERSION=1.5.107
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
 WORKDIR /cli
 RUN arch="$( [ "${TARGETARCH:-amd64}" = "arm64" ] && echo arm64 || echo x64 )" \
@@ -49,7 +49,7 @@ RUN arch="$( [ "${TARGETARCH:-amd64}" = "arm64" ] && echo arm64 || echo x64 )" \
 
 # ── the machine ──
 FROM ${NODE_IMAGE}
-ARG IRIS_VERSION=1.5.98
+ARG IRIS_VERSION=1.5.107
 ARG DESKTOP_VERSION=1.18.269
 ARG MACHINE_REVISION=dev
 # iptables is for the best-effort egress lock (works only where the platform grants NET_ADMIN).
@@ -64,7 +64,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
  && groupadd -g 1001 iris-agent \
  && useradd -M -d /data/agent -u 1001 -g 1001 -G iris-projects -s /bin/bash iris-agent \
  && passwd -l iris >/dev/null && passwd -l iris-agent >/dev/null
-COPY --from=cli /cli/iris /usr/local/bin/iris
+# The CLI is NOT installed in /usr/local/bin (#196152): root owns that, the service runs as `iris`,
+# and `iris update` replaces the file it runs from, so on every rented machine it failed (EACCES).
+# The image keeps a read-only copy; the supervisor puts it at ~/.iris/bin/iris, owned by `iris`,
+# where it updates itself. /usr/local/bin/iris is a wrapper that runs that one (see the script).
+COPY --from=cli --chown=0:0 /cli/iris /opt/iris-machine/cli/iris
 COPY --from=engine /e/iris-cli /usr/local/bin/iris-cli
 COPY --from=daemon --chown=1000:1000 /opt/iris-daemon /opt/iris-daemon
 COPY machine/rootfs/ /opt/iris-machine/
@@ -76,6 +80,8 @@ RUN chmod 755 /opt/iris-machine/*.sh \
  && install -m 0440 -o root -g root /opt/iris-machine/sudoers-iris-agent /etc/sudoers.d/iris-agent \
  && visudo -cf /etc/sudoers.d/iris-agent \
  && install -m 0755 -o root -g root /opt/iris-machine/iris-agent-run.sh /usr/local/bin/iris-agent-run \
+ && install -m 0755 -o root -g root /opt/iris-machine/iris-cli-wrapper.sh /usr/local/bin/iris \
+ && chmod 755 /opt/iris-machine/cli /opt/iris-machine/cli/iris \
  && find / -xdev -type f -perm /6000 ! -path /usr/bin/sudo -exec chmod ug-s {} + \
  && git config --system safe.directory '*' \
  && printf '{"image_revision":"%s","iris_cli":"%s","desktop_engine":"%s"}\n' \
@@ -84,6 +90,7 @@ RUN chmod 755 /opt/iris-machine/*.sh \
 # Everything the customer keeps lives on the one volume at /data: HOME is on it, so ~/.iris
 # (sign-in, node identity, chats, playbooks) and ~/projects survive restarts and redeploys.
 ENV HOME=/data/home \
+    PATH=/data/home/.iris/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     XDG_DATA_HOME=/data/home/.iris/xdg/data \
     XDG_STATE_HOME=/data/home/.iris/xdg/state \
     XDG_CONFIG_HOME=/data/home/.iris/xdg/config \

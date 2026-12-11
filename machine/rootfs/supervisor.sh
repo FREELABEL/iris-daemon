@@ -26,8 +26,30 @@ jget() { node -e 'try{const v=require(process.argv[1])[process.argv[2]];if(v!=nu
 
 # The daemon lives in the image; the CLI and the daemon both expect it at ~/.iris/bridge.
 [ -L "$H/.iris/bridge" ] || { rm -rf "$H/.iris/bridge"; ln -s /opt/iris-daemon "$H/.iris/bridge"; }
-# The daemon looks for the CLI at ~/.iris/bin/iris; without it, it would re-install the CLI.
-mkdir -p "$H/.iris/bin"; [ -e "$H/.iris/bin/iris" ] || ln -s /usr/local/bin/iris "$H/.iris/bin/iris"
+# The CLI (#196152). The daemon and every `iris` command use ~/.iris/bin/iris, and `iris update`
+# replaces the file it runs from, so it must be a real file this user owns. The image carries a
+# read-only copy; it is copied here when there is none, when there is a symlink (volumes from
+# images up to 1.0.9 linked to the root-owned /usr/local/bin/iris, which no update could replace),
+# or when the one here is older than the image's. One that updated itself past the image is kept.
+SEED_CLI=/opt/iris-machine/cli/iris
+seed_cli() {
+  local u="$H/.iris/bin/iris" want have=""
+  mkdir -p "$H/.iris/bin"
+  [ -L "$u" ] && have="a link to $(readlink "$u")"
+  want="$("$SEED_CLI" --version 2>/dev/null | tail -1)"
+  if [ -f "$u" ] && [ ! -L "$u" ]; then
+    have="$("$u" --version 2>/dev/null | tail -1)"
+    if [ -n "$have" ] && [ "$(printf '%s\n%s\n' "$want" "$have" | sort -V | tail -1)" = "$have" ]; then
+      return 0
+    fi
+  fi
+  if cp -f "$SEED_CLI" "$u.seed.$$" && chmod 755 "$u.seed.$$" && mv -f "$u.seed.$$" "$u"; then
+    log "cli: ${have:-none} → $want at ~/.iris/bin/iris (from the image; it updates itself from here)"
+  else
+    rm -f "$u.seed.$$"; log "WARNING: could not install the CLI at ~/.iris/bin/iris"
+  fi
+}
+seed_cli
 # The engine's IRIS provider (the only one enabled), refreshed on every start. Its key is
 # {env:IRIS_API_KEY}, set for the engine process only.
 cp -f "$M/opencode.json" "$XDG_CONFIG_HOME/opencode/opencode.json"

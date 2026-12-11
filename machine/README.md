@@ -10,7 +10,15 @@ provider such as Railway: the same three parts, configured from env instead of b
 |---|---|---|
 | Daemon | this repo (the commit the image is built from) | Hive node, phone endpoint `127.0.0.1:3291`, relay tunnel |
 | Engine | `iris-cli serve` from the IRIS Desktop Linux .deb (`DESKTOP_VERSION`, default 1.18.269) | `127.0.0.1:4096`, password in `~/.iris/desktop-engine.json` (0600) |
-| CLI | IRIS CLI release (`IRIS_VERSION`, default 1.5.98), checksum-verified | `iris`, signed in as the customer |
+| CLI | IRIS CLI release (`IRIS_VERSION`, default 1.5.107), checksum-verified | `~/.iris/bin/iris`, owned by `iris`, signed in as the customer; updates itself |
+
+The CLI lives at `~/.iris/bin/iris` (first on `PATH`), a file the service user owns, so `iris update`
+and the fleet maintenance task can replace it (#196152). The image keeps a read-only copy at
+`/opt/iris-machine/cli/iris`; on every boot the supervisor copies it there when the home has no CLI, a
+symlink (volumes from images up to 1.0.9 linked to a root-owned `/usr/local/bin/iris`, where every
+update failed with `EACCES`), or an older CLI than the image's. A CLI that updated itself past the
+image is kept. `/usr/local/bin/iris` is a wrapper that runs the user's CLI (or the image's copy for
+a user who cannot read `~/.iris`, such as `iris-agent`).
 
 The CLI's own `iris serve` is the wrong server for this (it answers `/global/health` with HTML);
 the engine has to be the Desktop sidecar.
