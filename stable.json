@@ -1,9 +1,9 @@
 {
   "schema": 1,
-  "commit": "d25dd500e39414c4f6c5b0bf04b9a48c34ecee22",
-  "tarball_url": "https://codeload.github.com/FREELABEL/iris-daemon/tar.gz/d25dd500e39414c4f6c5b0bf04b9a48c34ecee22",
-  "tarball_sha256": "dfda59cc2c6532e9012f71dfa35aee17cafb2d7d5ad741b446c8d7e3bae56fc6",
-  "published_at": "2026-12-11T05:54:10.031Z",
+  "commit": "0a4b37ec79e1b2ad456163445d6edc0362acacb5",
+  "tarball_url": "https://codeload.github.com/FREELABEL/iris-daemon/tar.gz/0a4b37ec79e1b2ad456163445d6edc0362acacb5",
+  "tarball_sha256": "0802187968212859e62951c36167c5730f937a1b7c83af998fc2a454f82eb944",
+  "published_at": "2026-12-11T17:07:36.140Z",
   "hold": false,
-  "ci_run": "https://github.com/FREELABEL/iris-daemon/actions/runs/48723779010"
+  "ci_run": "https://github.com/FREELABEL/iris-daemon/actions/runs/48832175332"
 }
