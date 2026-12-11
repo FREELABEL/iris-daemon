@@ -142,14 +142,35 @@ describe('decide', () => {
     assert.equal(au.decide({ ...b, busy: '1 task(s) running or queued' }).action, 'busy')
     assert.equal(au.decide({ ...b, bad: { [B]: { status: 'rolled-back', permanent: true } } }).action, 'skip')
   })
-  test('no manifest on Windows → unsupported, said plainly, never attempted', () => {
-    const d = au.decide({ ...base, install: bare, runningCommit: null, platform: 'win32' })
-    assert.equal(d.action, 'skip')
-    assert.equal(d.result, 'unsupported')
-    assert.match(d.reason, /Windows/)
+  // #196152 step 8: Windows restarts through the IRIS scheduled task. With it, Windows follows the
+  // Mac/Linux rules exactly; without it, nothing could start the daemon again after the stop.
+  const winTask = { ...okInstall, windowsTask: 'IRIS Hive Node' }
+  const winBare = { ...bare, windowsTask: 'IRIS Hive Node' }
+  test('Windows with the scheduled task: a manifest install updates, a manifest-less one is adopted', () => {
+    assert.equal(au.decide({ ...base, install: winTask, platform: 'win32' }).action, 'update')
+    const d = au.decide({ ...base, install: winBare, runningCommit: null, platform: 'win32' })
+    assert.equal(d.action, 'adopt')
+    assert.match(d.reason, /bridge\.prev/)
   })
-  test('an install WITH a manifest is never an adoption, on any OS', () => {
-    for (const platform of ['linux', 'darwin', 'win32']) assert.equal(au.decide({ ...base, platform }).action, 'update')
+  test('Windows with NO scheduled task → unsupported (update AND adoption), said plainly with the fix, never attempted', () => {
+    for (const install of [{ ...okInstall, windowsTask: null }, { ...bare, windowsTask: null }, okInstall, bare]) {
+      const d = au.decide({ ...base, install, runningCommit: install.manifest ? A : null, platform: 'win32' })
+      assert.equal(d.action, 'skip', JSON.stringify(install))
+      assert.equal(d.result, 'unsupported')
+      assert.match(d.reason, /scheduled task/)
+      assert.match(d.reason, /installer/)
+    }
+  })
+  test('Windows: every other guard still wins over the task — off, hold, busy, up to date, a commit that failed here', () => {
+    const b = { ...base, install: winBare, runningCommit: null, platform: 'win32' }
+    assert.equal(au.decide({ ...b, enabled: false }).result, 'off')
+    assert.equal(au.decide({ ...b, pin: { ...pinB, hold: true } }).result, 'held')
+    assert.equal(au.decide({ ...b, busy: '1 task(s) running or queued' }).action, 'busy')
+    assert.equal(au.decide({ ...b, bad: { [B]: { status: 'rolled-back', permanent: true } } }).action, 'skip')
+    assert.equal(au.decide({ ...base, install: winTask, runningCommit: B, platform: 'win32' }).result, 'up-to-date')
+  })
+  test('the scheduled-task rule is Windows-only: Mac/Linux never ask for one', () => {
+    for (const platform of ['linux', 'darwin']) assert.equal(au.decide({ ...base, platform }).action, 'update')
   })
   test('held pin', () => assert.equal(au.decide({ ...base, pin: { ...pinB, hold: true } }).result, 'held'))
   test('up to date', () => assert.equal(au.decide({ ...base, runningCommit: B }).result, 'up-to-date'))
@@ -407,16 +428,45 @@ describe('AutoUpdater (fakes)', () => {
     }
   })
 
-  test('no manifest on Windows → `unsupported` with the reason, the CLI never touched', async () => {
-    const { u, calls } = make({ install: bare, running: null, help: FULL_HELP, platform: 'win32' })
+  test('Windows, no scheduled task → `unsupported` with the reason, the CLI never touched, the task reported as none', async () => {
+    for (const install of [{ ...bare, windowsTask: null }, { ...okInstall, windowsTask: null }]) {
+      const { u, calls } = make({ install, running: install.manifest ? A : null, help: FULL_HELP, platform: 'win32' })
+      const r = await u.check()
+      assert.equal(r.result, 'unsupported')
+      assert.equal(calls.length, 0)
+      const rep = u.report()
+      assert.equal(rep.result, 'unsupported')
+      assert.equal(rep.install, install.manifest ? 'manifest' : 'none')
+      assert.match(rep.adopt_blocked, /scheduled task/)
+      assert.equal(rep.windows_task, null)
+      assert.match(au.describe({ last: { result: rep.result, detail: rep.detail } }), /^unsupported: Windows/)
+    }
+  })
+
+  test('Windows WITH the scheduled task: a manifest-less install is adopted through the CLI exactly as on Mac/Linux', async () => {
+    const { u, calls } = make({ install: { ...bare, windowsTask: 'IRIS Hive Node' }, running: null, help: FULL_HELP, platform: 'win32' })
     const r = await u.check()
-    assert.equal(r.result, 'unsupported')
-    assert.equal(calls.length, 0)
-    const rep = u.report()
-    assert.equal(rep.result, 'unsupported')
-    assert.equal(rep.install, 'none')
-    assert.match(rep.adopt_blocked, /Windows/)
-    assert.match(au.describe({ last: { result: rep.result, detail: rep.detail } }), /^unsupported: Windows/)
+    assert.equal(r.result, 'updating')
+    const real = realCalls(calls)
+    assert.equal(real.length, 1)
+    assert.equal(real[0].bin, 'C:\\Users\\First Last\\.iris\\bin\\iris.exe', 'one argv element, space and all')
+    assert.deepEqual(real[0].args, au.updateArgs(pinB, { adopt: true }))
+    assert.ok(real[0].args.includes('--force') && real[0].args.includes('--detach-restart'))
+    assert.equal(u.report().windows_task, 'IRIS Hive Node')
+  })
+
+  test('Windows WITH the scheduled task and a manifest: a normal update, never --force', async () => {
+    const { u, calls } = make({ install: { ...okInstall, windowsTask: 'IRIS Hive Daemon' }, help: FULL_HELP, platform: 'win32' })
+    assert.equal((await u.check()).result, 'updating')
+    const real = realCalls(calls)
+    assert.equal(real.length, 1)
+    assert.ok(!real[0].args.includes('--force'))
+  })
+
+  test('the Mac/Linux report has no windows_task key', async () => {
+    const { u } = make({ help: FULL_HELP })
+    await u.check()
+    assert.equal('windows_task' in u.report(), false)
   })
 
   test('no manifest: opt-out, a held pin and a busy machine still skip — nothing is run', async () => {
@@ -444,9 +494,22 @@ describe('installFacts', () => {
     fs.writeFileSync(path.join(dir, '.iris-daemon-version.json'), '{"schema":1,"commit":"' + A + '"')
     assert.equal(au.installFacts(dir, dir).manifest, false, 'truncated JSON is not a manifest')
     fs.writeFileSync(path.join(dir, '.iris-daemon-version.json'), JSON.stringify({ schema: 1, commit: A, files: {} }))
-    const f = au.installFacts(dir, dir)
+    const f = au.installFacts(dir, dir, { platform: 'linux' })
     assert.deepEqual(f, { git: false, manifest: true, runsFromBridge: true })
     assert.equal(au.installKind(f), 'manifest')
+  })
+  test('Windows asks schtasks for the IRIS task by its fixed names; other platforms never ask', () => {
+    const dir = bridge()
+    let asked = 0
+    assert.equal('windowsTask' in au.installFacts(dir, dir, { platform: 'linux', findTask: () => { asked++; return 'x' } }), false)
+    assert.equal(asked, 0)
+    assert.equal(au.installFacts(dir, dir, { platform: 'win32', findTask: () => 'IRIS Hive Node' }).windowsTask, 'IRIS Hive Node')
+    const seen = []
+    const found = au.windowsTask({ run: (cmd, args) => { seen.push([cmd, ...args]); return { status: args[2] === 'IRIS Hive Daemon' ? 0 : 1 } } })
+    assert.equal(found, 'IRIS Hive Daemon', 'the older hand-made task name counts too')
+    assert.deepEqual(seen, [['schtasks.exe', '/Query', '/TN', 'IRIS Hive Node'], ['schtasks.exe', '/Query', '/TN', 'IRIS Hive Daemon']])
+    assert.equal(au.windowsTask({ run: () => ({ status: 1 }) }), null)
+    assert.equal(au.windowsTask({ run: () => null }), null, 'schtasks missing or crashed → no task, never a guess')
   })
   test('a git checkout is a git checkout, manifest or not', () => {
     const dir = bridge()
