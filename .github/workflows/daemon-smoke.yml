@@ -119,6 +119,31 @@ jobs:
         shell: pwsh
         run: node --test tests/auto-update.test.js
 
+      # #196152 step 8: the stop / swap / start / verify / roll back an update does on Windows, run
+      # for real — a real "IRIS Hive Node" scheduled task, the installer's iris-daemon.cmd, a bridge
+      # under a path with a space, and the RELEASED Windows CLI's own `iris daemon update --finish`.
+      # The CLI is the published binary (checksum checked), not a build: this is what machines run.
+      - name: the Windows update swap and rollback, with the released CLI
+        shell: pwsh
+        env:
+          CLI_VERSION: v1.5.106
+          IRIS_WINDOWS_SWAP_REQUIRED: '1'
+        run: |
+          $d = Join-Path $env:RUNNER_TEMP "iris cli"
+          New-Item -ItemType Directory -Force -Path $d | Out-Null
+          $base = "https://github.com/FREELABEL/iris-opencode/releases/download/$env:CLI_VERSION"
+          Invoke-WebRequest "$base/iris-windows-x64.zip" -OutFile "$d\iris.zip"
+          # -OutFile, not .Content: PowerShell 7 hands an octet-stream body back as BYTES.
+          Invoke-WebRequest "$base/iris-windows-x64.zip.sha256" -OutFile "$d\iris.zip.sha256"
+          $want = ((Get-Content "$d\iris.zip.sha256" -Raw).Trim() -split '\s+')[0].ToLower()
+          $got = (Get-FileHash "$d\iris.zip" -Algorithm SHA256).Hash.ToLower()
+          if ($want -ne $got) { throw "iris-windows-x64.zip checksum mismatch: want $want got $got" }
+          Expand-Archive "$d\iris.zip" -DestinationPath $d -Force
+          $env:IRIS_CLI_BIN = (Get-ChildItem $d -Recurse -Filter iris.exe | Select-Object -First 1).FullName
+          if (-not $env:IRIS_CLI_BIN) { throw "no iris.exe in the release zip" }
+          & $env:IRIS_CLI_BIN --version
+          node --test tests/windows-update-swap.test.js
+
       - name: local IRIS server credentials on real Windows (no mode or uid; pid and loopback still apply)
         shell: pwsh
         run: node --test tests/engine-auth-local-servers.test.js
