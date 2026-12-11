@@ -25,6 +25,7 @@ const path = require('path')
 const crypto = require('crypto')
 const { connectTunnel } = require('./client')
 const { obtainCertificate } = require('./acme')
+const { shouldReplaceAccount, replaceAccountKey } = require('./acme-account')
 const x509 = require('./x509')
 
 const arg = (k, d) => { const i = process.argv.indexOf('--' + k); return i > 0 ? process.argv[i + 1] : d }
@@ -54,7 +55,8 @@ function keyFile (f) {
   if (!fs.existsSync(file(f))) fs.writeFileSync(file(f), x509.newKey().export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 })
   return crypto.createPrivateKey(fs.readFileSync(file(f)))
 }
-const accountKey = keyFile('account.key')
+let accountKey = keyFile('account.key')
+let accountFailures = 0 // in a row, with this account key
 const certKey = keyFile('node.key')
 
 function savedCert (r) {
@@ -159,11 +161,20 @@ function writeStatus (relays) {
       r.tunnel.setCertificate(got.cert, certKey)
       say('cert', { relay: r.id, notAfter: got.notAfter.toISOString(), issuer: staging ? 'staging' : 'letsencrypt' })
       r.failures = 0
+      accountFailures = 0
     } catch (e) {
       // Keep serving the old certificate if there is one; try again soon — 2, 4, 8 … max 60 min.
       r.failures = (r.failures || 0) + 1
       const inMin = Math.min(2 ** r.failures, 60)
       say('error', { relay: r.id, message: `certificate: ${e.message}`, retryInMinutes: inMin })
+      if (shouldReplaceAccount(e, ++accountFailures)) {
+        try {
+          replaceAccountKey(dir, x509.newKey().export({ type: 'pkcs8', format: 'pem' }))
+          accountKey = crypto.createPrivateKey(fs.readFileSync(file('account.key')))
+          accountFailures = 0
+          say('account', { relay: r.id, replaced: true, reason: (e.acme && e.acme.type) || e.message })
+        } catch (err) { say('error', { relay: r.id, message: `could not replace the account key: ${err.message}` }) }
+      }
       setTimeout(() => ensureCert(r), inMin * 60e3)
     } finally { r.renewing = false }
   }
