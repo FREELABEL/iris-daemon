@@ -233,6 +233,19 @@ function extractToken (headers, rawUrl) {
   return { token, fromQuery, url: url.slice(0, q) + (keep.length ? '?' + keep.join('&') : '') }
 }
 
+/** Only a path on THIS machine: '//host' or '/\\host' would leave it (an open redirect). */
+function sameOriginPath (url) {
+  const u = String(url || '/')
+  return u.startsWith('/') && !u.startsWith('//') && !u.startsWith('/\\') ? u : '/'
+}
+
+/** The tiny same-origin page that moves the browser to the clean address (HTML- and JS-escaped). */
+function handoverPage (path) {
+  const html = path.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
+  const js = JSON.stringify(path).replace(/</g, '\\u003c')
+  return `<!doctype html><meta charset="utf-8"><meta name="robots" content="noindex"><meta http-equiv="refresh" content="0;url=${html}"><title>IRIS</title><script>location.replace(${js})</script>`
+}
+
 /** A top-level page load (not fetch/XHR/EventSource): the only request worth turning into a cookie. */
 function isNavigation (headers) {
   const mode = String(headers['sec-fetch-mode'] || '')
@@ -344,15 +357,21 @@ function createHandlers ({ getKey, getNodeId, settings, allowed, engine, access 
 
     // A page opened with ?iris_token= (the web app's launcher hands over this way): keep the pass as
     // this machine's cookie and send the browser to the same address without it (#196231).
+    // NOT a 302 (found in the first real run, 2026-12-11): the hand-over is a navigation that STARTED
+    // on heyiris.io, so a redirect to the clean address is still cross-site and the browser withholds
+    // the SameSite=Strict cookie it just received — the clean page arrived with no pass and got 401.
+    // A page served from this address that moves itself is a same-site navigation, so the cookie goes.
     if (g.fromQuery && req.method === 'GET' && isNavigation(req.headers)) {
       const maxAge = Math.max(0, Math.floor(g.exp - now() / 1000))
-      res.writeHead(302, {
-        location: g.url,
+      const clean = sameOriginPath(g.url)
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
         'set-cookie': `${PASS_COOKIE}=${g.token}; Path=/; Max-Age=${maxAge}; Secure; HttpOnly; SameSite=Strict`,
         'cache-control': 'no-store',
-        'referrer-policy': 'no-referrer'
+        'referrer-policy': 'no-referrer',
+        'content-security-policy': "default-src 'none'; script-src 'unsafe-inline'"
       })
-      return res.end()
+      return res.end(handoverPage(clean))
     }
 
     const up = http.request({ host: '127.0.0.1', port: g.port, method: req.method, path: g.url, headers: forwardHeaders(req.headers, g.engine, g.port, g.viewer) })
