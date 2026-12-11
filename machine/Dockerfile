@@ -64,6 +64,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
  && groupadd -g 1001 iris-agent \
  && useradd -M -d /data/agent -u 1001 -g 1001 -G iris-projects -s /bin/bash iris-agent \
  && passwd -l iris >/dev/null && passwd -l iris-agent >/dev/null
+# The agent's `browser` tool (#196259). The engine looks for Chrome at fixed paths, /usr/bin/chromium
+# among them, or at $IRIS_BROWSER_CHROME (opencode src/iris/browser-driver.ts findChrome). Without one
+# it said "Chrome isn't installed" and fell back to webfetch. Debian's chromium plus a basic font set
+# so pages render text; it runs headless, so no X server. Set explicitly so the lookup never depends on
+# the path list.
+RUN apt-get update && apt-get install -y --no-install-recommends chromium fonts-liberation fonts-dejavu-core \
+ && rm -rf /var/lib/apt/lists/* \
+ && /usr/bin/chromium --version
 # The CLI is NOT installed in /usr/local/bin (#196152): root owns that, the service runs as `iris`,
 # and `iris update` replaces the file it runs from, so on every rented machine it failed (EACCES).
 # The image keeps a read-only copy; the supervisor puts it at ~/.iris/bin/iris, owned by `iris`,
@@ -96,6 +104,7 @@ ENV HOME=/data/home \
     XDG_CONFIG_HOME=/data/home/.iris/xdg/config \
     XDG_CACHE_HOME=/data/home/.iris/xdg/cache \
     ENGINE_PORT=4096 \
+    IRIS_BROWSER_CHROME=/usr/bin/chromium \
     IRIS_MACHINE=1
 LABEL org.opencontainers.image.source="https://github.com/FREELABEL/iris-daemon" \
       org.opencontainers.image.description="IRIS machine: a rented IRIS computer (Hive node + IRIS Desktop engine + phone access)" \
