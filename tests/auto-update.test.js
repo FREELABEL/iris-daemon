@@ -118,7 +118,8 @@ describe('the pin', () => {
 })
 
 describe('decide', () => {
-  const base = { enabled: true, install: okInstall, runningCommit: A, pin: pinB, bad: {}, busy: null, now: Date.now() }
+  // platform pinned: these cases are about the Mac/Linux rules, and this file also runs on Windows CI.
+  const base = { enabled: true, install: okInstall, runningCommit: A, pin: pinB, bad: {}, busy: null, now: Date.now(), platform: 'linux' }
   test('updates when behind and idle', () => assert.equal(au.decide(base).action, 'update'))
   test('off', () => assert.equal(au.decide({ ...base, enabled: false }).result, 'off'))
   test('a git checkout (developer machine) is left alone', () => assert.equal(au.decide({ ...base, install: { ...okInstall, git: true } }).action, 'skip'))
