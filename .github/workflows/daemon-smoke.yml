@@ -133,7 +133,9 @@ jobs:
           New-Item -ItemType Directory -Force -Path $d | Out-Null
           $base = "https://github.com/FREELABEL/iris-opencode/releases/download/$env:CLI_VERSION"
           Invoke-WebRequest "$base/iris-windows-x64.zip" -OutFile "$d\iris.zip"
-          $want = ((Invoke-WebRequest "$base/iris-windows-x64.zip.sha256").Content -split '\s+')[0].ToLower()
+          # -OutFile, not .Content: PowerShell 7 hands an octet-stream body back as BYTES.
+          Invoke-WebRequest "$base/iris-windows-x64.zip.sha256" -OutFile "$d\iris.zip.sha256"
+          $want = ((Get-Content "$d\iris.zip.sha256" -Raw).Trim() -split '\s+')[0].ToLower()
           $got = (Get-FileHash "$d\iris.zip" -Algorithm SHA256).Hash.ToLower()
           if ($want -ne $got) { throw "iris-windows-x64.zip checksum mismatch: want $want got $got" }
           Expand-Archive "$d\iris.zip" -DestinationPath $d -Force
