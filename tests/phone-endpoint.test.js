@@ -7,6 +7,7 @@ const fs = require('fs')
 const os = require('os')
 const path = require('path')
 const { PhoneEndpoint, liveUrls, signToken, signToken2, verifyToken, decodeViewer, extractToken, readSettings, MAX_TTL_S } = require('../daemon/phone-endpoint')
+const extractTokenRaw = extractToken
 const { NodeAccess } = require('../daemon/node-access')
 const { TunnelKeepAlive } = require('../daemon/tunnel-keepalive')
 
@@ -101,6 +102,7 @@ test('verifyToken hp2: verifies and returns the signed segment and who it is; ev
 })
 
 test('extractToken: Basic iris:<t>, Bearer, ?iris_token= — and the query param is always stripped', () => {
+  const extractToken = (h, u) => { const r = extractTokenRaw(h, u); return { token: r.token, url: r.url } } // shape pinned before fromQuery (#196231)
   assert.deepStrictEqual(extractToken({ authorization: basic('iris', 'hp1.a') }, '/x'), { token: 'hp1.a', url: '/x' })
   assert.deepStrictEqual(extractToken({ authorization: 'Bearer hp1.b' }, '/x'), { token: 'hp1.b', url: '/x' })
   // The app's "Connect by address" sends the engine's own username, opencode (#194511): an hp1 pass
@@ -677,4 +679,71 @@ test('heartbeat engine_version: junk is never reported, and no engine means none
   const off = new PhoneEndpoint({ getKey: () => KEY, getNodeId: () => NODE, home: none, now: () => NOW, log: () => {} })
   await off.refreshEngineVersion()
   assert.strictEqual('engine_version' in off.report(), false)
+})
+
+// ---- IRIS in the browser (#196231): the web app loads from the machine's own relay address ----
+// A browser cannot put a header on the page's own <script>/<link> loads, so a pass opened once with
+// ?iris_token= becomes a host-only cookie for that machine, and the address bar is cleaned.
+
+const PASS_COOKIE = '__Host-iris_pass'
+const cookieOf = (setCookie) => [].concat(setCookie || []).find((c) => c.startsWith(PASS_COOKIE + '='))
+
+test('extractToken: the pass cookie is read last — header, then ?iris_token=, then the cookie', () => {
+  const c = `theme=dark; ${PASS_COOKIE}=from-cookie; other=1`
+  assert.strictEqual(extractToken({ cookie: c }, '/').token, 'from-cookie')
+  assert.strictEqual(extractToken({ cookie: c }, '/?iris_token=from-query').token, 'from-query')
+  assert.strictEqual(extractToken({ cookie: c, authorization: 'Bearer from-header' }, '/?iris_token=q').token, 'from-header')
+  assert.strictEqual(extractToken({ cookie: 'x-iris_pass=nope; __Host-iris_passX=nope' }, '/').token, null, 'only the exact name counts')
+  assert.strictEqual(extractToken({ cookie: c }, '/?iris_token=q').fromQuery, true)
+  assert.strictEqual(extractToken({ cookie: c }, '/').fromQuery, false)
+})
+
+test('opening the machine with ?iris_token=: 302 to the clean address, pass cookie set host-only, HttpOnly, Strict, until the pass expires', { timeout: 10000 }, async (t) => {
+  const { port, eng, token } = await setup(t)
+  const before = eng.seen.length
+  const r = await get(port, `/session/abc?x=1&iris_token=${encodeURIComponent(token)}`, { accept: 'text/html', 'sec-fetch-mode': 'navigate' })
+  assert.strictEqual(r.status, 302)
+  assert.strictEqual(r.headers.location, '/session/abc?x=1', 'the pass never stays in the address bar')
+  const c = cookieOf(r.headers['set-cookie'])
+  assert.ok(c, 'the pass cookie is set')
+  assert.ok(c.startsWith(`${PASS_COOKIE}=${token};`))
+  for (const attr of ['Path=/', 'Secure', 'HttpOnly', 'SameSite=Strict']) assert.ok(c.split('; ').includes(attr), attr)
+  assert.ok(!/;\s*Domain=/i.test(c), 'host-only: never shared with another machine or heyiris.io')
+  const maxAge = Number((c.match(/Max-Age=(\d+)/) || [])[1])
+  assert.ok(maxAge > 43000 && maxAge <= 43200, `lives as long as the pass, got ${maxAge}`)
+  assert.strictEqual(eng.seen.length, before, 'the redirect itself never reaches the engine')
+})
+
+test('the pass cookie alone opens pages, API calls and the terminal; it never reaches the engine', { timeout: 10000 }, async (t) => {
+  const { port, eng, token } = await setup(t)
+  const r = await get(port, '/session?directory=%2Ftmp', { cookie: `theme=dark; ${PASS_COOKIE}=${token}` })
+  assert.strictEqual(r.status, 200)
+  const last = eng.seen.at(-1)
+  assert.strictEqual(last.headers.authorization, basic('opencode', ENGINE_PASSWORD))
+  assert.ok(!JSON.stringify(last.headers).includes(token), 'the pass never reaches the engine')
+  assert.strictEqual(last.headers.cookie, 'theme=dark', 'the app\'s own cookies still pass through')
+  // an API call carrying a header and no query is not redirected
+  const api = await get(port, '/session', { authorization: basic('iris', token) })
+  assert.strictEqual(api.status, 200)
+  // the terminal (WebSocket) with only the cookie
+  const up = await new Promise((resolve) => {
+    const req = http.request({ host: '127.0.0.1', port, path: '/pty/1/connect', headers: { connection: 'Upgrade', upgrade: 'websocket', cookie: `${PASS_COOKIE}=${token}` } })
+    req.on('upgrade', (res, socket) => { socket.destroy(); resolve(res.statusCode) })
+    req.on('response', (res) => resolve(res.statusCode))
+    req.end()
+  })
+  assert.strictEqual(up, 101)
+})
+
+test('a bad, expired or other-node pass in the cookie is refused like any other: 401, engine never hears of it', { timeout: 10000 }, async (t) => {
+  const { port, eng } = await setup(t)
+  const before = eng.seen.length
+  for (const bad of ['junk', signToken({ key: KEY, nodeId: 'other-node' }), signToken({ key: 'wrong', nodeId: NODE })]) {
+    const r = await get(port, '/', { cookie: `${PASS_COOKIE}=${bad}` })
+    assert.strictEqual(r.status, 401)
+    assert.ok(!cookieOf(r.headers['set-cookie']), 'nothing is set for a refused pass')
+  }
+  const q = await get(port, '/?iris_token=junk', { accept: 'text/html', 'sec-fetch-mode': 'navigate' })
+  assert.strictEqual(q.status, 401, 'a bad pass in the query is never turned into a cookie')
+  assert.strictEqual(eng.seen.length, before)
 })
