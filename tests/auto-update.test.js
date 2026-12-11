@@ -28,6 +28,15 @@ describe('schedule', () => {
     assert.ok(au.firstDelay(0.999) < 5 * MIN)
     assert.ok(au.firstDelay(0.5) > 2 * MIN)
   })
+  test('on an IRIS cloud machine the first check waits the normal ~6 h, not 2–5 min (#196257)', () => {
+    // A new cloud machine is opened in a browser within a minute; an early update restarted the
+    // daemon 2.5 min in and the person's first page loaded blank.
+    const machine = { IRIS_MACHINE: '1' }
+    assert.equal(au.firstDelay(0, machine), au.nextDelay(0))
+    assert.ok(au.firstDelay(0.999, machine) > 5 * HOUR)
+    assert.equal(au.firstDelay(0, {}), 2 * MIN)            // a person's computer is unchanged
+    assert.equal(au.firstDelay(0, { IRIS_MACHINE: '0' }), 2 * MIN)
+  })
   test('then every 6 h ± 30 min', () => {
     assert.equal(au.nextDelay(0), 5.5 * HOUR)
     assert.equal(au.nextDelay(0.5), 6 * HOUR)
