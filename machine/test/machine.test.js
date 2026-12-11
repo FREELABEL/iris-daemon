@@ -170,19 +170,20 @@ test('supervisor: restart-engine request → TERM the engine; run_engine restart
 
 // #195880 — the first-boot phone loop. Runs the real function from supervisor.sh with a fake `iris`
 // CLI, no sleeps, and a fake ~/.iris; returns what it logged and how often it called `phone on`.
-function runPhoneLoop({ phoneJson, failUntil = 99, turnOnByHandAfter = 0, userId = '193' }) {
+function runPhoneLoop({ phoneJson, failUntil = 99, turnOnByHandAfter = 0, userId = '193', marker = false }) {
   const os = require('os')
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'phone-loop-'))
   const H = path.join(dir, 'home'), bin = path.join(dir, 'bin')
   fs.mkdirSync(path.join(H, '.iris/machine'), { recursive: true }); fs.mkdirSync(path.join(H, '.iris/logs')); fs.mkdirSync(bin)
   if (phoneJson) fs.writeFileSync(path.join(H, '.iris/phone.json'), JSON.stringify(phoneJson))
+  if (marker) fs.writeFileSync(path.join(H, '.iris/machine/phone-initialized'), '2026-12-09T21:59:34Z\n')
   // The fake CLI: fails (as a full relay does) until call `failUntil`; after call `turnOnByHandAfter`
   // the owner has turned phone on by hand.
   fs.writeFileSync(path.join(bin, 'iris'), `#!/bin/bash
 n=$(( $(cat "${dir}/calls" 2>/dev/null || echo 0) + 1 )); echo $n > "${dir}/calls"; echo "$*" >> "${dir}/args"
-if [ ${turnOnByHandAfter} -gt 0 ] && [ $n -ge ${turnOnByHandAfter} ]; then echo '{"enabled":true,"name":"by-hand"}' > "${H}/.iris/phone.json"; fi
+if [ ${turnOnByHandAfter} -gt 0 ] && [ $n -ge ${turnOnByHandAfter} ]; then echo '{"enabled":true,"name":"by-hand","url":"https://by-hand.hivemesh.net"}' > "${H}/.iris/phone.json"; fi
 if [ $n -lt ${failUntil} ]; then echo "relay: this account already has 10 tunnel names"; exit 1; fi
-echo '{"enabled":true}' > "${H}/.iris/phone.json"; echo ok
+echo '{"enabled":true,"url":"https://box-phone.hivemesh.net"}' > "${H}/.iris/phone.json"; echo ok
 `, { mode: 0o755 })
   const sv = fs.readFileSync(path.join(__dirname, '../rootfs/supervisor.sh'), 'utf-8')
   const fn = (name) => sv.slice(sv.indexOf(`${name}() {`), sv.indexOf('\n}\n', sv.indexOf(`${name}() {`)) + 3)
@@ -190,7 +191,7 @@ echo '{"enabled":true}' > "${H}/.iris/phone.json"; echo ok
   const script = [
     `H=${JSON.stringify(H)}; ST="$H/.iris/machine"; MACHINE_NAME=box; USER_ID=${userId}; NNP=(); PATH=${JSON.stringify(bin)}:$PATH`,
     'log() { echo "LOG $*"; }', 'sleep() { :; }', 'sdk_ready() { :; }', 'daemon_up() { :; }',
-    line('jget'), fn('phone_on_now'), fn('first_boot_phone'), 'first_boot_phone; echo "RC $?"',
+    line('jget'), fn('phone_on_now'), fn('phone_half_on'), fn('first_boot_phone'), 'first_boot_phone; echo "RC $?"',
   ].join('\n')
   const out = execFileSync('bash', ['-c', script], { encoding: 'utf-8', timeout: 20000 })
   const read = (f) => (fs.existsSync(f) ? fs.readFileSync(f, 'utf-8') : '')
@@ -198,7 +199,7 @@ echo '{"enabled":true}' > "${H}/.iris/phone.json"; echo ok
 }
 
 test('phone loop: phone already on (turned on by hand) → done, never calls phone on', () => {
-  const r = runPhoneLoop({ phoneJson: { enabled: true, name: 'by-hand' } })
+  const r = runPhoneLoop({ phoneJson: { enabled: true, name: 'by-hand', url: 'https://by-hand.hivemesh.net' } })
   assert.strictEqual(r.calls, 0)
   assert.ok(r.marker)
   assert.match(r.out, /RC 0/)
@@ -222,6 +223,26 @@ test('phone loop: keeps failing → one plain line with the reason, falls back t
   assert.strictEqual(plain.length, 1)
   assert.match(plain[0], /already has 10 tunnel names/)
   assert.match(plain[0], /iris hive phone on/)
+})
+
+test('phone loop: enabled with no address (a failed turn-on) is not on → it turns phone on', () => {
+  const r = runPhoneLoop({ phoneJson: { enabled: true, port: 3291, url: null, tunnel: null }, failUntil: 1 })
+  assert.strictEqual(r.calls, 1)
+  assert.doesNotMatch(r.out, /already on/)
+  assert.match(r.phone, /"url":"https:\/\/box-phone/)
+  assert.ok(r.marker)
+})
+
+test('phone loop: a machine stuck half-on from an earlier boot retries despite its marker', () => {
+  const r = runPhoneLoop({ phoneJson: { enabled: true, port: 3291, url: null, tunnel: null }, marker: true, failUntil: 1 })
+  assert.strictEqual(r.calls, 1)
+  assert.match(r.phone, /"url":"https:\/\/box-phone/)
+})
+
+test('phone loop: the marker still means done when the owner turned phone off', () => {
+  const r = runPhoneLoop({ phoneJson: { enabled: false, url: null }, marker: true })
+  assert.strictEqual(r.calls, 0)
+  assert.match(r.out, /RC 0/)
 })
 
 test('supervisor: the kit does not wait for phone access', () => {

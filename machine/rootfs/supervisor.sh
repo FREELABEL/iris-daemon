@@ -124,15 +124,23 @@ daemon_up() { curl -fsS -m 3 "http://127.0.0.1:${A2A_PORT:-3200}/health" >/dev/n
 # back to one that includes the account id.
 # Every try re-checks the marker and ~/.iris/phone.json: if phone access is already on (the owner
 # turned it on by hand, any name), the job is done, so a failing retry never runs over it (#195880).
+# "On" means enabled AND an address. An older CLI that failed to claim its relay name (a DNS
+# timeout at first boot) left enabled:true with no url; taking that for on stopped the retries for
+# good, and the machine was never phone ready.
 phone_on_now() {
-  [ "$(jget "$H/.iris/phone.json" enabled)" = "true" ]
+  [ "$(jget "$H/.iris/phone.json" enabled)" = "true" ] && [ -n "$(jget "$H/.iris/phone.json" url)" ]
+}
+
+# Enabled with no address: a failed turn-on, not the owner's choice. Retried even after the marker.
+phone_half_on() {
+  [ "$(jget "$H/.iris/phone.json" enabled)" = "true" ] && [ -z "$(jget "$H/.iris/phone.json" url)" ]
 }
 
 first_boot_phone() {
   [ "${IRIS_PHONE_ACCESS:-on}" = "off" ] && { log "phone: IRIS_PHONE_ACCESS=off, leaving it off"; return 0; }
   local tries=0 name="${MACHINE_NAME}-phone" out="$ST/phone-try.log" why
   while true; do
-    [ -f "$ST/phone-initialized" ] && return 0
+    [ -f "$ST/phone-initialized" ] && ! phone_half_on && return 0
     if phone_on_now; then
       date -u +%FT%TZ > "$ST/phone-initialized"; log "phone: already on, first-boot setup done"; return 0
     fi
