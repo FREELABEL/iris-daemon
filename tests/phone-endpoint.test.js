@@ -698,12 +698,17 @@ test('extractToken: the pass cookie is read last — header, then ?iris_token=, 
   assert.strictEqual(extractToken({ cookie: c }, '/').fromQuery, false)
 })
 
-test('opening the machine with ?iris_token=: 302 to the clean address, pass cookie set host-only, HttpOnly, Strict, until the pass expires', { timeout: 10000 }, async (t) => {
+test('opening the machine with ?iris_token=: a same-origin hand-over page to the clean address, pass cookie set host-only, HttpOnly, Strict, until the pass expires', { timeout: 10000 }, async (t) => {
   const { port, eng, token } = await setup(t)
   const before = eng.seen.length
   const r = await get(port, `/session/abc?x=1&iris_token=${encodeURIComponent(token)}`, { accept: 'text/html', 'sec-fetch-mode': 'navigate' })
-  assert.strictEqual(r.status, 302)
-  assert.strictEqual(r.headers.location, '/session/abc?x=1', 'the pass never stays in the address bar')
+  // 200, not 302: a redirect would still be part of the cross-site navigation from heyiris.io, and
+  // the browser would withhold the Strict cookie on the clean page (the first real run, 2026-12-11).
+  assert.strictEqual(r.status, 200)
+  assert.strictEqual(r.headers.location, undefined)
+  assert.ok(r.body.includes('location.replace("/session/abc?x=1")'), 'moves itself to the clean address')
+  assert.ok(r.body.includes('url=/session/abc?x=1'), 'and a meta refresh if scripts are off')
+  assert.ok(!r.body.includes(token), 'the pass never appears in the page or the address bar')
   const c = cookieOf(r.headers['set-cookie'])
   assert.ok(c, 'the pass cookie is set')
   assert.ok(c.startsWith(`${PASS_COOKIE}=${token};`))
@@ -746,4 +751,15 @@ test('a bad, expired or other-node pass in the cookie is refused like any other:
   const q = await get(port, '/?iris_token=junk', { accept: 'text/html', 'sec-fetch-mode': 'navigate' })
   assert.strictEqual(q.status, 401, 'a bad pass in the query is never turned into a cookie')
   assert.strictEqual(eng.seen.length, before)
+})
+
+test('the hand-over page never leaves this machine and escapes what it echoes', { timeout: 10000 }, async (t) => {
+  const { port, token } = await setup(t)
+  const nav = { accept: 'text/html', 'sec-fetch-mode': 'navigate' }
+  const evil = await get(port, `//evil.example/x?iris_token=${encodeURIComponent(token)}`, nav)
+  assert.strictEqual(evil.status, 200)
+  assert.ok(!evil.body.includes('evil.example'), 'a //host path falls back to /')
+  assert.ok(evil.body.includes('location.replace("/")'))
+  const xss = await get(port, `/a?q=%22%3E%3Cscript%3Ealert(1)%3C%2Fscript%3E&iris_token=${encodeURIComponent(token)}`, nav)
+  assert.ok(!/<script>alert/i.test(xss.body), 'no markup from the address reaches the page')
 })
