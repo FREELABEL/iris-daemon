@@ -180,8 +180,29 @@ function verifyToken (token, { key, nodeId, now = Date.now(), memberMaxTtlS = nu
  * The token a request carries, and its URL with `iris_token` removed. Header first; the query is
  * stripped whatever the header said, so the token never reaches the engine or its logs.
  */
+// IRIS in the browser (#196231): the web app loads from this machine's own relay address, and a
+// browser cannot put a header on the page's <script>/<link> loads. So a pass opened once with
+// ?iris_token= becomes this cookie: host-only (__Host- forbids Domain), Secure, HttpOnly, Strict.
+const PASS_COOKIE = '__Host-iris_pass'
+
+function cookiePass (cookieHeader) {
+  for (const part of String(cookieHeader || '').split(';')) {
+    const eq = part.indexOf('=')
+    if (eq === -1) continue
+    if (part.slice(0, eq).trim() === PASS_COOKIE) return part.slice(eq + 1).trim() || null
+  }
+  return null
+}
+
+/** The Cookie header without our pass, or undefined when nothing else is left. */
+function withoutPassCookie (cookieHeader) {
+  const keep = String(cookieHeader || '').split(';').map((p) => p.trim()).filter((p) => p && p.split('=')[0].trim() !== PASS_COOKIE)
+  return keep.length ? keep.join('; ') : undefined
+}
+
 function extractToken (headers, rawUrl) {
   let token = null
+  let fromQuery = false
   const auth = String(headers.authorization || '')
   if (/^bearer /i.test(auth)) token = auth.slice(7).trim()
   else if (/^basic /i.test(auth)) {
@@ -196,19 +217,27 @@ function extractToken (headers, rawUrl) {
   }
   const url = String(rawUrl || '/')
   const q = url.indexOf('?')
-  if (q === -1) return { token, url }
+  if (q === -1) return { token: token || cookiePass(headers.cookie), fromQuery: false, url }
   const keep = []
   for (const part of url.slice(q + 1).split('&')) {
     const eq = part.indexOf('=')
     let k = eq === -1 ? part : part.slice(0, eq)
     try { k = decodeURIComponent(k.replace(/\+/g, ' ')) } catch {}
     if (k === 'iris_token') {
-      if (!token && eq !== -1) { try { token = decodeURIComponent(part.slice(eq + 1).replace(/\+/g, ' ')) } catch {} }
+      if (!token && eq !== -1) { try { token = decodeURIComponent(part.slice(eq + 1).replace(/\+/g, ' ')); fromQuery = true } catch {} }
       continue
     }
     keep.push(part)
   }
-  return { token, url: url.slice(0, q) + (keep.length ? '?' + keep.join('&') : '') }
+  if (!token) token = cookiePass(headers.cookie)
+  return { token, fromQuery, url: url.slice(0, q) + (keep.length ? '?' + keep.join('&') : '') }
+}
+
+/** A top-level page load (not fetch/XHR/EventSource): the only request worth turning into a cookie. */
+function isNavigation (headers) {
+  const mode = String(headers['sec-fetch-mode'] || '')
+  if (mode) return mode === 'navigate'
+  return String(headers.accept || '').includes('text/html')
 }
 
 const corsFor = (origin) => (origin && APP_ORIGINS.has(origin) ? { 'access-control-allow-origin': origin, vary: 'Origin' } : {})
@@ -237,6 +266,7 @@ function forwardHeaders (headers, engine, port, viewer = null) {
   for (const [k, v] of Object.entries(headers)) {
     const lk = k.toLowerCase()
     if (HOP.has(lk) || lk.startsWith(VIEWER_HEADER)) continue
+    if (lk === 'cookie') { const rest = withoutPassCookie(v); if (rest) out[k] = rest; continue }
     out[k] = v
   }
   out.host = `127.0.0.1:${port}`
@@ -282,14 +312,14 @@ function createHandlers ({ getKey, getNodeId, settings, allowed, engine, access 
     // The platform rotated the node key and the daemon could not pick up the new one (#195843): the old
     // key is dead, so no pass signed with it is honoured, whatever its expiry says.
     if (keyRevoked()) return { status: 401, body: KEY_CHANGED }
-    const { token, url } = extractToken(req.headers, req.url)
+    const { token, url, fromQuery } = extractToken(req.headers, req.url)
     const v = verifyToken(token, { key: getKey(), nodeId: getNodeId(), now: now(), memberMaxTtlS: access.memberMaxTtlS() })
     if (!v.ok) { log(`refused: ${v.why}`); return { status: 401, body: { error: 'unauthorized', message: v.why } } }
     // A valid signature is not enough once the owner has removed this person (#195843).
     if (v.who && !access.allows(v.who)) { log(`refused: viewer ${v.who.id} is no longer a member`); return { status: 403, body: NOT_A_MEMBER } }
     const e = engine()
     if (!e) return { status: 503, body: { error: 'desktop_not_running' } }
-    return { engine: e, port: Number(e.base.split(':').pop()), url, viewer: v.viewer, who: v.who }
+    return { engine: e, port: Number(e.base.split(':').pop()), url, viewer: v.viewer, who: v.who, exp: v.exp, fromQuery, token }
   }
 
   function request (req, res) {
@@ -311,6 +341,19 @@ function createHandlers ({ getKey, getNodeId, settings, allowed, engine, access 
     const g = gate(req)
     if (g.status) return send(res, g.status, g.body, origin)
     if (g.who) track(g.who.id, req.socket)
+
+    // A page opened with ?iris_token= (the web app's launcher hands over this way): keep the pass as
+    // this machine's cookie and send the browser to the same address without it (#196231).
+    if (g.fromQuery && req.method === 'GET' && isNavigation(req.headers)) {
+      const maxAge = Math.max(0, Math.floor(g.exp - now() / 1000))
+      res.writeHead(302, {
+        location: g.url,
+        'set-cookie': `${PASS_COOKIE}=${g.token}; Path=/; Max-Age=${maxAge}; Secure; HttpOnly; SameSite=Strict`,
+        'cache-control': 'no-store',
+        'referrer-policy': 'no-referrer'
+      })
+      return res.end()
+    }
 
     const up = http.request({ host: '127.0.0.1', port: g.port, method: req.method, path: g.url, headers: forwardHeaders(req.headers, g.engine, g.port, g.viewer) })
     up.on('response', (ur) => {
