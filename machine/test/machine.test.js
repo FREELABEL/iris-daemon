@@ -128,7 +128,7 @@ test('kit: none installs nothing; a bad kit name is refused', () => {
 })
 
 test('shell scripts parse', () => {
-  for (const f of ['entrypoint.sh', 'supervisor.sh', 'iris-agent-run.sh']) execFileSync('bash', ['-n', path.join(__dirname, '../rootfs', f)])
+  for (const f of ['entrypoint.sh', 'supervisor.sh', 'iris-agent-run.sh', 'iris-cli-wrapper.sh']) execFileSync('bash', ['-n', path.join(__dirname, '../rootfs', f)])
   execFileSync('bash', ['-n', path.join(__dirname, 'agent-isolation.sh')])
 })
 
@@ -250,4 +250,75 @@ test('supervisor: the kit does not wait for phone access', () => {
   assert.match(sv, /^first_boot_phone &$/m)
   assert.match(sv, /^apply_kit &$/m)
   assert.doesNotMatch(sv, /first_boot_phone; apply_kit/)
+})
+
+// #196152 — the CLI must be a file the service user owns, or `iris update` can never replace it.
+// Runs the real seed_cli from supervisor.sh against a fake image copy and a fake ~/.iris/bin.
+function runSeed({ existing }) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seed-cli-'))
+  const H = path.join(dir, 'home'), seed = path.join(dir, 'seed-iris'), rootCli = path.join(dir, 'usr-local-bin-iris')
+  fs.mkdirSync(path.join(H, '.iris/bin'), { recursive: true })
+  const fake = (v) => `#!/bin/sh\necho ${v}\n`
+  fs.writeFileSync(seed, fake('1.5.107'), { mode: 0o755 })
+  // even one that reports a NEWER version: a symlink is never kept (its target is not ours to update)
+  fs.writeFileSync(rootCli, fake('1.5.200'), { mode: 0o755 })
+  const u = path.join(H, '.iris/bin/iris')
+  if (existing === 'symlink') fs.symlinkSync(rootCli, u)
+  else if (existing) fs.writeFileSync(u, fake(existing), { mode: 0o755 })
+  const sv = fs.readFileSync(path.join(__dirname, '../rootfs/supervisor.sh'), 'utf-8')
+  const fn = sv.slice(sv.indexOf('seed_cli() {'), sv.indexOf('\n}\n', sv.indexOf('seed_cli() {')) + 3)
+  const script = [`set -uo pipefail; H=${JSON.stringify(H)}; SEED_CLI=${JSON.stringify(seed)}`, 'log() { echo "LOG $*"; }', fn, 'seed_cli; echo "RC $?"'].join('\n')
+  const out = execFileSync('bash', ['-c', script], { encoding: 'utf-8', timeout: 20000 })
+  const lst = fs.lstatSync(u)
+  return { out, isLink: lst.isSymbolicLink(), mode: lst.mode & 0o777, version: execFileSync(u, { encoding: 'utf-8' }).trim(), rootCli: fs.readFileSync(rootCli, 'utf-8') }
+}
+
+test('cli: none in the home → the image\'s copy, a real 0755 file', () => {
+  const r = runSeed({ existing: null })
+  assert.strictEqual(r.isLink, false); assert.strictEqual(r.mode, 0o755); assert.strictEqual(r.version, '1.5.107')
+  assert.match(r.out, /LOG cli: none → 1\.5\.107/)
+})
+
+test('cli: a volume from an older image (symlink to the root-owned CLI) → replaced by a real file; the target is untouched', () => {
+  const r = runSeed({ existing: 'symlink' })
+  assert.match(r.out, /LOG cli: a link to .*usr-local-bin-iris → 1\.5\.107/)
+  assert.strictEqual(r.isLink, false); assert.strictEqual(r.version, '1.5.107')
+  assert.match(r.rootCli, /1\.5\.200/)
+})
+
+test('cli: one that updated itself past the image is kept', () => {
+  const r = runSeed({ existing: '1.5.120' })
+  assert.strictEqual(r.version, '1.5.120'); assert.doesNotMatch(r.out, /LOG cli:/)
+})
+
+test('cli: an older one than the image\'s is replaced', () => {
+  const r = runSeed({ existing: '1.5.99' })
+  assert.strictEqual(r.version, '1.5.107'); assert.match(r.out, /LOG cli: 1\.5\.99 → 1\.5\.107/)
+})
+
+test('cli: /usr/local/bin/iris runs the user\'s CLI, never follows a symlink there, else the image copy', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cli-wrapper-'))
+  const u = path.join(dir, 'user-iris'), seed = path.join(dir, 'seed-iris')
+  fs.writeFileSync(seed, '#!/bin/sh\necho "seed $*"\n', { mode: 0o755 })
+  const src = fs.readFileSync(path.join(__dirname, '../rootfs/iris-cli-wrapper.sh'), 'utf-8')
+  assert.match(src, /^u=\/data\/home\/\.iris\/bin\/iris$/m)
+  assert.match(src, /^exec \/opt\/iris-machine\/cli\/iris "\$@"$/m)
+  const w = path.join(dir, 'wrapper')
+  fs.writeFileSync(w, src.replace('/data/home/.iris/bin/iris', u).replace('/opt/iris-machine/cli/iris', seed), { mode: 0o755 })
+  assert.strictEqual(execFileSync(w, ['a', 'b c'], { encoding: 'utf-8' }).trim(), 'seed a b c')
+  fs.symlinkSync(w, u) // an old volume's link back to /usr/local/bin/iris: must not loop
+  assert.strictEqual(execFileSync(w, ['x'], { encoding: 'utf-8', timeout: 5000 }).trim(), 'seed x')
+  fs.unlinkSync(u); fs.writeFileSync(u, '#!/bin/sh\necho "user $*"\n', { mode: 0o755 })
+  assert.strictEqual(execFileSync(w, ['update'], { encoding: 'utf-8' }).trim(), 'user update')
+})
+
+test('cli: the image installs the CLI outside /usr/local/bin and puts ~/.iris/bin first on PATH', () => {
+  const df = fs.readFileSync(path.join(__dirname, '../Dockerfile'), 'utf-8')
+  assert.doesNotMatch(df, /COPY --from=cli \/cli\/iris \/usr\/local\/bin\/iris/)
+  assert.match(df, /COPY --from=cli --chown=0:0 \/cli\/iris \/opt\/iris-machine\/cli\/iris/)
+  assert.match(df, /install -m 0755 -o root -g root \/opt\/iris-machine\/iris-cli-wrapper\.sh \/usr\/local\/bin\/iris/)
+  assert.match(df, /PATH=\/data\/home\/\.iris\/bin:/)
+  const sv = fs.readFileSync(path.join(__dirname, '../rootfs/supervisor.sh'), 'utf-8')
+  assert.doesNotMatch(sv, /ln -s \/usr\/local\/bin\/iris/)
+  assert.match(sv, /^seed_cli$/m)
 })
