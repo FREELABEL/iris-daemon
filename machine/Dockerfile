@@ -25,7 +25,7 @@ RUN test -f daemon.js && test -f daemon/phone-endpoint.js && node --check daemon
 # ── the IRIS CLI release binary, checksum-verified ──
 FROM ${NODE_IMAGE} AS cli
 ARG TARGETARCH
-ARG IRIS_VERSION=1.5.107
+ARG IRIS_VERSION=1.5.108
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
 WORKDIR /cli
 RUN arch="$( [ "${TARGETARCH:-amd64}" = "arm64" ] && echo arm64 || echo x64 )" \
@@ -49,7 +49,7 @@ RUN arch="$( [ "${TARGETARCH:-amd64}" = "arm64" ] && echo arm64 || echo x64 )" \
 
 # ── the machine ──
 FROM ${NODE_IMAGE}
-ARG IRIS_VERSION=1.5.107
+ARG IRIS_VERSION=1.5.108
 ARG DESKTOP_VERSION=1.18.269
 ARG MACHINE_REVISION=dev
 # iptables is for the best-effort egress lock (works only where the platform grants NET_ADMIN).
