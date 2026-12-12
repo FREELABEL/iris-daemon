@@ -2326,7 +2326,10 @@ LIMIT ${limit}
               if (err) {
                 const msg = (stderr || err.message || '').trim()
                 if (msg.includes('unable to open') || msg.includes('authorization denied')) {
-                  return reject(new Error(`Cannot read chat.db — ${tccFixOneLine()}`))
+                  // macOS refused this daemon: IRIS Desktop reads it under its own grant (2026-12-11).
+                  const tcc = `Cannot read chat.db — ${tccFixOneLine()}`
+                  const { queryViaIris, deniedEverywhere } = require('../lib/iris-store-read')
+                  return queryViaIris('imessage', sql).then(resolve, (e) => reject(deniedEverywhere(tcc, e)))
                 }
                 return reject(new Error(`sqlite3: ${msg.slice(0, 300)}`))
               }
@@ -2422,7 +2425,10 @@ LIMIT ${limit}
               if (err) {
                 const msg = (stderr || err.message || '').trim()
                 if (msg.includes('unable to open') || msg.includes('authorization denied')) {
-                  return reject(new Error(`Cannot read Mail Envelope Index — ${tccFixOneLine()}`))
+                  // macOS refused this daemon: IRIS Desktop reads it under its own grant (2026-12-11).
+                  const tcc = `Cannot read Mail Envelope Index — ${tccFixOneLine()}`
+                  const { queryViaIris, deniedEverywhere } = require('../lib/iris-store-read')
+                  return queryViaIris('mail', sql).then(resolve, (e) => reject(deniedEverywhere(tcc, e)))
                 }
                 return reject(new Error(`sqlite3: ${msg.slice(0, 300)}`))
               }
@@ -2437,10 +2443,10 @@ LIMIT ${limit}
 
         const maxBody = Math.max(200, Math.min(10000, parseInt(req.query.max_body || '4000', 10) || 4000))
         const { bodyFor } = require('../drivers/apple-mail-message')
-        const messages = result.map((row) => {
+        const messages = await Promise.all(result.map(async (row) => {
           // The body comes from the .emlx. The `summaries` preview was used before: it is empty
           // until Mail builds one, so a search with include_body=1 often came back with no text.
-          const read = includeBody ? bodyFor(row.id, row.mailbox, maxBody) : null
+          const read = includeBody ? await bodyFor(row.id, row.mailbox, maxBody) : null
           return {
             id: row.id == null ? null : Number(row.id),
             date: row.ts || '',
@@ -2449,7 +2455,7 @@ LIMIT ${limit}
             body: read ? (read.text ?? (row.body || '').slice(0, maxBody)) : '',
             ...(read && read.error ? { body_error: read.error } : {}),
           }
-        })
+        }))
 
         res.json({ messages, count: messages.length, from, days })
       } catch (err) {

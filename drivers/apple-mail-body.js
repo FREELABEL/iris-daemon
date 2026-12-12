@@ -172,4 +172,26 @@ function readBody (rowid, mailboxUrl) {
   return { ...parsed, path: file, partial: /\.partial\.emlx$/.test(file) }
 }
 
-module.exports = { readBody, parseEmlx, htmlToText }
+/** Is Mail's folder closed to this process by macOS (as opposed to missing)? */
+function mailFolderRefused () {
+  try { fs.readdirSync(mailRoot()); return false } catch (e) { return e.code !== 'ENOENT' }
+}
+
+/**
+ * readBody, and when macOS refuses this daemon Mail's folder, the .emlx read by IRIS Desktop under
+ * its own Full Disk Access (lib/iris-store-read.js); parsed here either way, so the rules stay in one place.
+ */
+async function readBodyAsync (rowid, mailboxUrl) {
+  try {
+    return readBody(rowid, mailboxUrl)
+  } catch (e) {
+    if (process.env.IRIS_MAIL_DB || !mailFolderRefused()) throw e
+    const { mailBodyViaIris, deniedEverywhere } = require('../lib/iris-store-read')
+    const { tccDenialMessage } = require('../daemon/tcc-notice')
+    let got
+    try { got = await mailBodyViaIris(rowid, mailboxUrl) } catch (viaIris) { throw deniedEverywhere(tccDenialMessage('Mail'), viaIris) }
+    return { ...parseEmlx(got.raw), path: got.path, partial: got.partial }
+  }
+}
+
+module.exports = { readBody, readBodyAsync, parseEmlx, htmlToText }
