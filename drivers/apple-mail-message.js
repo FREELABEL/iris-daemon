@@ -9,7 +9,7 @@
  */
 
 const store = require('./apple-mail-store')
-const { readBody } = require('./apple-mail-body')
+const { readBodyAsync } = require('./apple-mail-body')
 
 /** A Mail index row id (what /api/mail/search returns as `id`), not an RFC Message-ID. */
 function isRowId (id) {
@@ -24,7 +24,7 @@ async function readMessage (id, maxBodyParam) {
   let body = null
   let bodyError = null
   try {
-    body = readBody(env.id, env.mailbox)
+    body = await readBodyAsync(env.id, env.mailbox)
   } catch (e) {
     // The envelope is still worth returning; the missing body is NAMED, never an empty string.
     bodyError = e.message
@@ -48,9 +48,9 @@ async function readMessage (id, maxBodyParam) {
 }
 
 /** Body text for a search row, or { error } — never the 1000-character `summaries` preview. */
-function bodyFor (rowid, mailboxUrl, max) {
+async function bodyFor (rowid, mailboxUrl, max) {
   try {
-    return { text: readBody(Number(rowid), mailboxUrl).text.slice(0, max) }
+    return { text: (await readBodyAsync(Number(rowid), mailboxUrl)).text.slice(0, max) }
   } catch (e) {
     return { error: e.message }
   }
