@@ -85,6 +85,12 @@ async function healNodeKey ({
   mergeConfig = require('../lib/config-merge').mergeConfig,
   log = console
 }) {
+  // #195866: a shared machine's sign-in may be its own limited key (iris_mk_), which cannot register
+  // nodes. Re-registering needs the OWNER's sign-in; without it, say so instead of a doomed request.
+  if (account && typeof account.token === 'string' && account.token.startsWith('iris_mk_')) {
+    log.warn('[daemon] Node key rejected (401). This computer runs on its own limited machine key, which cannot re-register it — the owner must re-connect it (sign in to IRIS on this computer, or run: iris hive connect).')
+    return { healed: false, reason: 'machine-key' }
+  }
   if (!account) {
     log.warn('[daemon] Node key rejected (401) and this machine is not signed in. Sign in (the IRIS app, or: iris auth login) — the daemon will repair itself on its next retry.')
     return { healed: false, reason: 'not-signed-in' }
@@ -139,4 +145,25 @@ async function healNodeKey ({
   return { healed: true, reason: 'healed', apiKey, nodeId }
 }
 
-module.exports = { healNodeKey, readAccount, isRejectedKey, machineFingerprint, nodeApiUrl }
+/**
+ * The node key was rejected WHILE RUNNING (#195843): the platform rotates it when the owner cuts
+ * someone off from a shared machine. Pick up the new one without a restart:
+ *   1. a key on disk that differs from the one in use (written by `iris hive connect`, the machine
+ *      image's configure step, or another heal) is adopted as is;
+ *   2. otherwise re-register with the signed-in account (healNodeKey), which reclaims this node by its
+ *      fingerprint and returns its current key.
+ * Returns {apiKey, source: 'config'|'heal', nodeId?} or null. Never throws.
+ */
+async function pickUpNodeKey ({ currentKey, configPath, heal, readFile = (f) => require('fs').readFileSync(f, 'utf-8') }) {
+  try {
+    const onDisk = JSON.parse(readFile(configPath)).node_api_key
+    if (typeof onDisk === 'string' && onDisk && onDisk !== currentKey) return { apiKey: onDisk, source: 'config' }
+  } catch { /* no config: go on to heal */ }
+  try {
+    const r = await heal()
+    if (r && r.healed && r.apiKey) return { apiKey: r.apiKey, source: 'heal', nodeId: r.nodeId }
+  } catch { /* healNodeKey never throws; a stand-in might */ }
+  return null
+}
+
+module.exports = { healNodeKey, pickUpNodeKey, readAccount, isRejectedKey, machineFingerprint, nodeApiUrl }

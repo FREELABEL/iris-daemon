@@ -42,7 +42,9 @@ function fakeSpawn (calls, { summary = { ok: true, sent: 0 }, hold = false } = {
 async function serve (opts) {
   const app = express()
   app.use(express.json())
-  mountKeywordDm(app, { log: () => {}, somLockFile: path.join(os.tmpdir(), 'no-such-som-lock'), ...opts })
+  // A fixed date after every built-in restriction, and no rules file on disk, so the machine's own
+  // ~/.iris/keyword-dm-accounts.json and today's date cannot change what these tests see.
+  mountKeywordDm(app, { log: () => {}, somLockFile: path.join(os.tmpdir(), 'no-such-som-lock'), now: () => new Date('2027-01-05T12:00:00'), accountRulesFile: path.join(os.tmpdir(), 'no-such-kdm-rules.json'), ...opts })
   const server = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)) })
   const base = `http://127.0.0.1:${server.address().port}`
   return { base, close: () => new Promise((r) => server.close(r)) }
@@ -160,5 +162,53 @@ test('ledger: returns this post\'s entries and the count actually sent', async (
     assert.deepStrictEqual(body.entries.map(e => e.handle), ['a', 'b', 'c'])
     assert.strictEqual(body.sent, 1)
     assert.strictEqual((await fetch(`${s.base}/api/instagram/keyword-dm/ledger?postUrl=nope`)).status, 400)
+  } finally { await s.close() }
+})
+
+// ── #196092: accounts that must not send, checked once the account is resolved ──
+
+test('a send from an account restricted today is refused before any browser starts; a dry run is not', async () => {
+  const calls = []
+  const s = await serve({ rootDir: fixtureRoot(), spawn: fakeSpawn(calls), now: () => new Date('2026-12-10T12:00:00') })
+  try {
+    const live = await post(s.base, { postUrl: POST, keyword: 'BETA', message: 'here is your key: ABC-123', account: 'heyiris.io', send: true })
+    assert.strictEqual(live.status, 403)
+    assert.match((await live.json()).error, /restricted/)
+    assert.strictEqual(calls.length, 0)
+    const dry = await post(s.base, { postUrl: POST, keyword: 'BETA', message: 'here is your key: ABC-123', account: 'heyiris.io' })
+    assert.strictEqual(dry.status, 200)
+    assert.strictEqual(calls.length, 1)
+  } finally { await s.close() }
+})
+
+test('no account given: the fallback session is checked too, so @thediscoverpage_ never sends an IRIS pitch', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kdm-route-'))
+  fs.mkdirSync(path.join(root, 'som'))
+  fs.writeFileSync(path.join(root, 'som', 'instagram-auth-thediscoverpage_.json'), '{"cookies":[]}')
+  const calls = []
+  const s = await serve({ rootDir: root, spawn: fakeSpawn(calls) })
+  try {
+    const r = await post(s.base, { postUrl: POST, keyword: 'BETA', message: 'Thanks! Your free month of IRIS: ABC-123', send: true })
+    assert.strictEqual(r.status, 403)
+    const body = await r.json()
+    assert.strictEqual(body.account, 'thediscoverpage_')
+    assert.strictEqual(calls.length, 0)
+    const other = await post(s.base, { postUrl: POST, keyword: 'FEATURE', message: 'send us your best track', send: true })
+    assert.strictEqual(other.status, 200, 'the same account may still DM for anything that is not IRIS')
+  } finally { await s.close() }
+})
+
+test('the rules file on the machine replaces the built-in rules and reaches the spec', async () => {
+  const rules = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'kdm-rules-')), 'r.json')
+  fs.writeFileSync(rules, JSON.stringify({ '@HeyIris.io': { until: '2099-01-01', reason: 'paused by hand' } }))
+  const calls = []
+  const s = await serve({ rootDir: fixtureRoot(), spawn: fakeSpawn(calls), accountRulesFile: rules })
+  try {
+    const r = await post(s.base, { postUrl: POST, keyword: 'BETA', message: 'hi', account: 'heyiris.io', send: true })
+    assert.strictEqual(r.status, 403)
+    assert.strictEqual((await r.json()).error, 'paused by hand')
+    const d = await post(s.base, { postUrl: POST, keyword: 'BETA', message: 'hi', account: 'heyiris.io' })
+    assert.strictEqual(d.status, 200)
+    assert.strictEqual(calls[0].opts.env.ACCOUNT_RULES_FILE, rules)
   } finally { await s.close() }
 })

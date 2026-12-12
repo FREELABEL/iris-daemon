@@ -17,13 +17,16 @@
  * No recorded tunnel → not ours to start (serve on never succeeded, or serve off cleared it). The
  * runner authenticates with this node's own key, which the platform binds to the node's owner — the
  * same account that claimed the name — so no user token is stored anywhere.
+ *
+ * The phone endpoint (#194511) records its tunnel the same way in ~/.iris/phone.json; a second
+ * instance with that file's `readSettings` keeps it up. Tunnels are per name, so the two never meet.
  */
 
 const fs = require('fs')
 const os = require('os')
 const path = require('path')
 const { spawn, spawnSync } = require('child_process')
-const { readSettings } = require('./inference-endpoint')
+const { readSettings: readInferenceSettings } = require('./inference-endpoint')
 
 const MIN_NODE = 20
 const BASE_DELAY_MS = 15_000
@@ -84,15 +87,19 @@ function runningPid (home, name) {
 }
 
 class TunnelKeepAlive {
-  constructor ({ home = os.homedir(), getApiBase, getKey, log = (m) => console.log(`[inference] ${m}`), spawnFn = spawn, probe = probeNode, now = () => Date.now() }) {
-    Object.assign(this, { home, getApiBase, getKey, log, spawnFn, probe, now })
+  constructor ({ home = os.homedir(), getApiBase, getKey, log = (m) => console.log(`[inference] ${m}`), spawnFn = spawn, probe = probeNode, now = () => Date.now(), readSettings = readInferenceSettings, enableHint = 'iris hive models serve on' }) {
+    Object.assign(this, { home, getApiBase, getKey, log, spawnFn, probe, now, readSettings, enableHint })
     this.state = { failures: 0, lastRestartAt: 0 }
   }
 
   tick () {
     try {
-      const s = readSettings(this.home)
+      const s = this.readSettings(this.home)
       const name = s.tunnel && s.tunnel.name
+      // A runner started before the daemon updated it keeps the OLD code running until something
+      // stops it (#194957: a tunnel must pick up the relay list). Stop it once; the restart below
+      // brings up the new runner. Only when the file is newer than the pid record, so never a loop.
+      if (name && s.enabled === true) this.replaceStale(name, s)
       const alive = !!(name && runningPid(this.home, name))
       const d = decideTunnelRestart({ settings: s, alive, now: this.now(), state: this.state })
       this.state = d.state
@@ -101,7 +108,7 @@ class TunnelKeepAlive {
       const runner = [s.tunnel.runner, path.join(this.home, '.iris', 'bridge', 'relay', 'tunnel.js'), path.join(__dirname, '..', 'relay', 'tunnel.js')]
         .find((r) => r && fs.existsSync(r))
       if (!node || !runner) {
-        this.log(`tunnel ${name} is down and cannot be restarted: ${!node ? `no Node ${MIN_NODE}+ (recorded: ${s.node || 'none'}) — run: iris hive models serve on` : 'relay runner not found — run: iris bridge install'}`)
+        this.log(`tunnel ${name} is down and cannot be restarted: ${!node ? `no Node ${MIN_NODE}+ (recorded: ${s.node || 'none'}) — run: ${this.enableHint}` : 'relay runner not found — run: iris bridge install'}`)
         return d
       }
       const pid = this.start({ name, node, runner, port: s.port, zones: s.tunnel.zones })
@@ -111,6 +118,27 @@ class TunnelKeepAlive {
       this.log(`tunnel keep-alive failed: ${err.message}`)
       return null
     }
+  }
+
+  /** Stop a live runner whose code on disk changed after it started. Returns true when it did. */
+  replaceStale (name, s) {
+    const pid = runningPid(this.home, name)
+    if (!pid) return false
+    const runner = [s.tunnel.runner, path.join(this.home, '.iris', 'bridge', 'relay', 'tunnel.js')].find((r) => r && fs.existsSync(r))
+    if (!runner) return false
+    let startedAt, changedAt
+    try {
+      startedAt = fs.statSync(path.join(tunnelDir(this.home, name), 'tunnel.pid')).mtimeMs
+      const relayDir = path.dirname(runner)
+      changedAt = Math.max(...['tunnel.js', 'client.js'].map((f) => { try { return fs.statSync(path.join(relayDir, f)).mtimeMs } catch { return 0 } }))
+    } catch { return false }
+    if (!(changedAt > startedAt)) return false
+    try { process.kill(pid, 'SIGTERM') } catch { return false }
+    // The state is reset so the replacement starts on this tick, not after a backoff.
+    this.state = { failures: 0, lastRestartAt: 0 }
+    this.log(`tunnel ${name}: its runner was updated after it started — restarting it on the new code`)
+    try { fs.unlinkSync(path.join(tunnelDir(this.home, name), 'tunnel.pid')) } catch {}
+    return true
   }
 
   start ({ name, node, runner, port, zones }) {

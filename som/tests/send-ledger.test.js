@@ -22,7 +22,7 @@ test('the event has the shape the server takes', () => {
 })
 
 test('journal outcomes map to server statuses; a dry run or a missing lead reports nothing', () => {
-  assert.strictEqual(sl.buildEvent({ ...base, outcome: 'delivered-unknown' }).status, 'sent') // spends the cap
+  assert.strictEqual(sl.buildEvent({ ...base, outcome: 'delivered-unknown' }).status, 'unconfirmed') // spends the cap, not confirmed
   assert.strictEqual(sl.buildEvent({ ...base, outcome: 'failed', error: 'no_dm_input' }).error, 'no_dm_input')
   assert.strictEqual(sl.buildEvent({ ...base, outcome: 'undeliverable' }).status, 'undeliverable')
   assert.strictEqual(sl.buildEvent({ ...base, outcome: 'dry-run' }), null)

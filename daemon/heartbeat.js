@@ -168,6 +168,11 @@ class Heartbeat {
     } catch (err) {
       this.failCount++
       console.error(`[heartbeat] Failed (${this.failCount}/${this.maxFails}): ${err.message}`)
+      // #195843 — a 401 while running is a rotated node key (the owner cut someone off). The daemon
+      // picks up the new one; without this it 401'd until someone restarted it.
+      if (Number(err.statusCode) === 401 && typeof this.onAuthRejected === 'function') {
+        try { Promise.resolve(this.onAuthRejected(err)).catch(() => {}) } catch { /* never stop the loop */ }
+      }
       // #193519 — the hub refused this machine as the node: another computer owns this key. Say it
       // plainly, once; retrying cannot fix it, re-registering this machine can.
       if (Number(err.statusCode) === 409 && /identity_conflict/.test(err.message) && !this.identityConflictReported) {

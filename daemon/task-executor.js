@@ -27,6 +27,7 @@ const phiVault = require('../lib/phi-vault')
 const nodeVault = require('../lib/node-vault')
 const portalCheckpoint = require('../lib/portal-checkpoint')
 const { planPeerExec } = require('./peer-exec')
+const sharedMachineGuard = require('./shared-machine-guard')
 const fs = require('fs')
 const path = require('path')
 const os = require('os')
@@ -46,7 +47,7 @@ try {
 // Single local admission-control authority (idempotency + resource exclusion).
 const { AdmissionGate } = require('./admission-gate')
 const { BROWSER_LAUNCH_FAILURE_RE } = require('../lib/playwright-setup')
-const { shellFor, scriptFor, pathDelimiterFor, describeSpawnFailure, interpreterFor, generatedScriptFor, posixScriptPlan } = require('../lib/shell-for-platform')
+const { shellFor, scriptFor, pathDelimiterFor, describeSpawnFailure, interpreterFor, fileInvocationFor, generatedScriptFor, posixScriptPlan } = require('../lib/shell-for-platform')
 // The user_script branch calls these. 1ab5101 (2026-08-28) wired them in without importing them
 // and without defining getIsolationState, so every saved-script run that got past the pull died
 // on a ReferenceError (#186174). Nothing reached that line until the auth fixes, so it hid.
@@ -453,6 +454,61 @@ function _resetCampaignConfigCache () {
  * opts.fresh           — skip the 5-minute memo (every send)
  * opts.requireDatabase — no som-config.js fallback: answer { source: 'unavailable', error } instead
  */
+// ── #195924: a som task runs ONE named campaign, and only while its switch is on ──
+// On 2026-12-07 six daily workflow schedules (SaddlePass, CatoDrive, Ayala, Pathways…) dispatched
+// `som` tasks whose prompt was a workflow description ("Guides new barn owners…"). The first word
+// ("Guides") matched no campaign, the executor only logged that, passed BOARD_ID='' to the spec,
+// and the spec's own defaults turned that into board 38 / "AI Course | V3" / @heyiris.io — the
+// `courses` campaign, which `iris som toggle` had switched OFF. 13 DMs went out in one run.
+// daemon-configs cannot answer "is it on": its `active` is the template flag, not the switch
+// `iris som toggle` writes (fl-api /api/v1/som/campaigns, the list `iris som status` reads).
+async function fetchSomCampaignSwitches ({ fetch: doFetch = fetch, identity, apiUrl } = {}) {
+  apiUrl = apiUrl || process.env.IRIS_FL_API_URL || process.env.FL_API_URL || 'https://raichu.heyiris.io'
+  const { token } = identity || resolveDaemonIdentity()
+  if (!token) return { error: 'no API token' }
+  try {
+    const res = await doFetch(`${apiUrl.replace(/\/$/, '')}/api/v1/som/campaigns`, {
+      headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+      signal: AbortSignal.timeout(15000),
+    })
+    if (!res.ok) return { error: `som/campaigns returned ${res.status}` }
+    const list = (await res.json())?.data?.campaigns
+    if (!Array.isArray(list)) return { error: 'som/campaigns response has no campaign list' }
+    return { list }
+  } catch (err) {
+    return { error: `som/campaigns fetch failed: ${err.message}` }
+  }
+}
+
+// Pure decision: may this som task run? Returns { ok: true, config } or { ok: false, reason }.
+// Every refusal ends "Nothing was sent." — there is no default campaign, board or account.
+function resolveSomCampaign (campaign, configs, switches) {
+  const known = Object.keys(configs || {})
+  const name = String(campaign || '').trim()
+  const config = name && Object.prototype.hasOwnProperty.call(configs || {}, name) ? configs[name] : null
+  if (!config) {
+    return {
+      ok: false,
+      reason: `SOM not run: "${name.slice(0, 40)}" is not a campaign (known: ${known.join(', ') || 'none'}). ` +
+        'A som task must name its campaign as the first word of the prompt; none is assumed. Nothing was sent.',
+    }
+  }
+  if (!config.boardId) {
+    return { ok: false, reason: `SOM not run: campaign "${name}" has no board. Nothing was sent.` }
+  }
+  if (!Array.isArray(switches)) {
+    return { ok: false, reason: `SOM not run: could not read whether "${name}" is switched on. Nothing was sent.` }
+  }
+  const sw = switches.find(c => c && c.name === name)
+  if (!sw || sw.active !== true) {
+    return {
+      ok: false,
+      reason: `SOM not run: campaign "${name}" is switched off (iris som status). Nothing was sent.`,
+    }
+  }
+  return { ok: true, config }
+}
+
 async function getCampaignConfigs (freelabelRoot, opts = {}) {
   const { data: dbData, error } = await fetchDbCampaignConfigs(opts)
   if (dbData?.configs && Object.keys(dbData.configs).length > 0) {
@@ -602,7 +658,9 @@ function getSomPreflightCheck () {
 // playbook_run/skill_run: `iris playbook run` exits 1 when a step failed — a scheduled
 // publisher that 401s must read as failed, not "with warnings" (#191214).
 // clip_cutter: a clip that never reaches IG must read as failed (#191214).
-const NONZERO_IS_FAILURE = new Set(['custom_playwright', 'som_batch', 'playbook_run', 'skill_run', 'clip_cutter'])
+// inbox_scan: on iris-hive-001 it crashed on every run for days ("Missing X server or $DISPLAY")
+// and was listed as completed (#194234).
+const NONZERO_IS_FAILURE = new Set(['custom_playwright', 'som_batch', 'playbook_run', 'skill_run', 'clip_cutter', 'inbox_scan'])
 function statusForExit (type, exitCode) {
   if (exitCode === 0) return 'completed'
   return NONZERO_IS_FAILURE.has(type) ? 'failed' : 'completed_with_warnings'
@@ -759,6 +817,27 @@ function hasDesktopSession () {
  */
 function playwrightHeadedFlag () {
   return hasDesktopSession() ? '--headed' : ''
+}
+
+// Per-account Playwright limit for inbox_scan (#194234). 3 min was too short for a busy inbox:
+// on 2026-11-25 @heyiris.io classified replies at ~8 s each and hit 180000 ms mid-scan, failing
+// the run after the smaller account had succeeded. The executor's 30-min browser watchdog still
+// bounds the whole task (two accounts at 10 min each fit inside it).
+const INBOX_SCAN_ACCOUNT_TIMEOUT_MS = 600000
+
+/**
+ * Prefix for a command that must run a HEADED browser (Instagram treats headless differently).
+ * On Linux with no display, a headed Chromium exits at once ("Missing X server or $DISPLAY") —
+ * inbox_scan did that on every run on iris-hive-001 (#194234). xvfb-run gives it a virtual
+ * display. Empty everywhere a display exists (macOS, a Linux desktop) or xvfb-run is missing.
+ */
+function headedDisplayPrefix (env = process.env, platform = process.platform, hasXvfbRun = null) {
+  if (platform !== 'linux') return ''
+  if (env.DISPLAY || env.WAYLAND_DISPLAY) return ''
+  if (hasXvfbRun === null) {
+    try { execSync('command -v xvfb-run', { stdio: 'ignore', timeout: 3000 }); hasXvfbRun = true } catch { hasXvfbRun = false }
+  }
+  return hasXvfbRun ? 'xvfb-run -a ' : ''
 }
 
 class TaskExecutor {
@@ -1226,6 +1305,21 @@ class TaskExecutor {
       return
     }
 
+    // ── Shared IRIS machine (#195954): work from anyone but the owner never runs as the owner. ──
+    // Before credentials, vault values or a workspace exist. Changes nothing on a machine without
+    // the agent user (see shared-machine-guard.js for the whole rule).
+    const shared = sharedMachineGuard.classify(task)
+    if (shared.mode === 'refuse') {
+      console.warn(`[executor] [${ts()}] task ${taskId} (${task.type}) from user ${task.user_id ?? '?'} refused on a shared machine: ${shared.reason}`)
+      this.gate.release(taskId)
+      this._drainGate(ts)
+      try {
+        await this.cloud.submitResult(taskId, { status: 'failed', error: shared.reason, output: '', duration_ms: 0, metadata: { shared_machine_refusal: true } })
+      } catch { /* non-critical: the server times the task out */ }
+      return
+    }
+    if (shared.mode === 'isolate') Object.defineProperty(task, '_runAsAgent', { value: true, enumerable: false, configurable: true })
+
     // Auto-install Playwright browsers on first browser task (idempotent — instant if already installed)
     // Pin to exact version from package.json to prevent version drift across nodes
     if (isBrowserTask && !this._playwrightChecked) {
@@ -1422,10 +1516,12 @@ class TaskExecutor {
 
         // Hive inbox: persist to ~/.iris/hive/inbox/
         let inboxEntry = null
+        let inboxError = null
         if (msgConfig.hive_inbox) {
           try {
             inboxEntry = await this._saveToHiveInbox(task)
           } catch (err) {
+            inboxError = err.message
             console.error(`[hive-inbox] Save failed: ${err.message}`)
           }
         }
@@ -1457,9 +1553,14 @@ class TaskExecutor {
         } catch { /* non-macOS or notification failed */ }
         clearInterval(progressInterval)
       outputStream.stop().catch(() => {})
+        // #194930 — the server tells the SENDER `delivered` on this word, so it is only given when
+        // the message is really in the inbox. A message that could not be saved reports failed
+        // with the reason, instead of "delivered" for something nobody can read.
+        const outcome = msgConfig.hive_inbox
+          ? require('../lib/hive-inbox-delivery').inboxResult({ entry: inboxEntry, error: inboxError, senderName })
+          : { status: 'completed', output: `Message delivered from ${senderName}` }
         await this.cloud.submitResult(taskId, {
-          status: 'completed',
-          output: `Message delivered from ${senderName}`,
+          ...outcome,
           duration_ms: Date.now() - startTime,
         })
         this.notifyDiscord(task, 'completed', Date.now() - startTime, [`Message from ${senderName}: ${msgText}`]).catch(() => {})
@@ -1565,6 +1666,18 @@ class TaskExecutor {
         clearInterval(progressInterval)
         outputStream.stop().catch(() => {})
         console.log(`[computer-use] ${payload.metadata?.desktop || '-'} → ${payload.status}${payload.error ? '  ' + payload.error : ''}`)
+        await this.cloud.submitResult(taskId, payload)
+        return
+      }
+
+      // ── Short-circuit: machine_host — run a rented IRIS machine as a container here (#195950) ──
+      // Owner-only, no command from the task, keys fetched once over this node's own channel.
+      if (task.type === 'machine_host') {
+        const { runMachineHostTask } = require('./machine-host-task')
+        const payload = await runMachineHostTask(task, { cloud: this.cloud })
+        clearInterval(progressInterval)
+        outputStream.stop().catch(() => {})
+        console.log(`[machine-host] ${task.config?.action || '-'} ${task.config?.name || '-'} → ${payload.status}${payload.error ? '  ' + payload.error : ''}`)
         await this.cloud.submitResult(taskId, payload)
         return
       }
@@ -2845,10 +2958,16 @@ class TaskExecutor {
           }
           console.log(`[executor] Campaign configs loaded from ${configSource}`)
 
-          const campaignConfig = somCampaignConfigs[campaign]
-          if (!campaignConfig) {
-            console.log(`[executor] ⚠️  Unknown SOM campaign: "${campaign}". Valid: ${Object.keys(somCampaignConfigs).join(', ')}`)
+          // #195924: no named campaign, or its switch is off → refuse. Never fall through to
+          // the spec's defaults (that is how board 38 sent while switched off).
+          const somSwitches = await fetchSomCampaignSwitches()
+          const somGate = resolveSomCampaign(campaign, somCampaignConfigs, somSwitches.list)
+          if (!somGate.ok) {
+            console.log(`[executor] ⛔ ${somGate.reason}${somSwitches.error ? ` (${somSwitches.error})` : ''}`)
+            reject(new Error(somGate.reason))
+            return
           }
+          const campaignConfig = somGate.config
 
           // ── Preflight: check for eligible leads before launching Chromium ──
           if (campaignConfig?.boardId) {
@@ -3847,7 +3966,7 @@ require(${JSON.stringify(path.join(__dirname, 'clip-hive-download.js'))})
 
           // Run sequentially — one browser per account
           const runnerScript = scanAccounts.map(a =>
-            `BOARD_ID=${a.boardId} IG_ACCOUNT=${a.igAccount} SINCE=${since} WRITE_BACK=${wb} DRY_RUN=${dry} SEND_REPLIES=${send} LIMIT=100 npx playwright test ${inboxSpecPath} --headed --timeout=180000`
+            `BOARD_ID=${a.boardId} IG_ACCOUNT=${a.igAccount} SINCE=${since} WRITE_BACK=${wb} DRY_RUN=${dry} SEND_REPLIES=${send} LIMIT=100 ${headedDisplayPrefix()}npx playwright test ${inboxSpecPath} --headed --timeout=${INBOX_SCAN_ACCOUNT_TIMEOUT_MS}`
           ).join(' && ')
           cmd = 'bash'
           args = ['-c', runnerScript]
@@ -4325,6 +4444,45 @@ exit 1
           break
         }
 
+        case 'session_abort': {
+          // A shared room's Stop (#194307): interrupt a running session through its own harness
+          // (Esc in the Claude Code pane, the opencode engine's abort, the ACP holder's cancel).
+          // The platform decided the caller may stop this room; this machine still decides whether
+          // it takes inbound control at all — the same switch session_message obeys.
+          const abortConfig = task.config || {}
+          if (!require('./remote-access').remoteAccessAllowed()) {
+            reject(new Error(require('./remote-access').REFUSAL))
+            return
+          }
+          const abortSid = String(abortConfig.session_id || '')
+          if (!/^[A-Za-z0-9_-]{1,128}$/.test(abortSid)) {
+            reject(new Error('session_abort: config.session_id is missing or has characters a session id never has'))
+            return
+          }
+          const abortProvider = String(abortConfig.provider || 'claude-code').replace(/^claude_code$/, 'claude-code')
+          if (!/^[a-z0-9-]{1,32}$/.test(abortProvider)) {
+            reject(new Error('session_abort: config.provider is not a harness name'))
+            return
+          }
+          const abortPort = parseInt(process.env.A2A_PORT || process.env.BRIDGE_PORT || '3200', 10)
+          const abortTokenPath = path.join(os.homedir(), '.iris', 'bridge-token')
+          const abortToken = fs.existsSync(abortTokenPath) ? fs.readFileSync(abortTokenPath, 'utf8').trim() : ''
+          if (!abortToken) {
+            reject(new Error(`session_abort needs the bridge token at ${abortTokenPath} — without it the bridge returns 401 and nothing is stopped`))
+            return
+          }
+          // --fail-with-body: a 404 ("not running here") or 409 ("not in tmux") fails the task AND
+          // carries the reason back to the person who pressed Stop.
+          const abortCmd = `curl -sS --fail-with-body -X POST "http://localhost:${abortPort}/api/sessions/${abortProvider}/${abortSid}/abort" -H "Content-Type: application/json" -H "X-Bridge-Key: ${abortToken}" -d '{}'`
+          {
+            const plan = shellFor(abortCmd)
+            cmd = plan.cmd
+            args = plan.args
+            spawnOptions = plan.spawnOptions
+          }
+          break
+        }
+
         case 'social_feed_sync': {
           // Sync Instagram feed data from residential IP → fl-api cache
           // prompt: "moore-life" or "moore-life,other-profile" or "--auto" or empty (defaults to --auto)
@@ -4713,8 +4871,12 @@ exit 1
           {
             const interp = interpreterFor(ext)
             if (interp.unsupported) { reject(new Error(interp.reason)); return }
-            cmd = interp.cmd
-            args = [...interp.args, fullScriptPath, ...(task.config?.args || [])]
+            // fileInvocationFor quotes a .cmd/.bat path for cmd.exe's /s and carries
+            // windowsVerbatimArguments — a path with a space split otherwise (#195046).
+            const inv = fileInvocationFor(interp, fullScriptPath, task.config?.args || [])
+            cmd = inv.cmd
+            args = inv.args
+            spawnOptions = inv.spawnOptions
           }
 
           // Optional cwd override (also sandboxed)
@@ -4918,6 +5080,15 @@ exit 1
         ...(task._vaultEnv || {})
       }
 
+      // #195954: another person's command on a shared IRIS machine runs as the agent user. sudo
+      // resets the environment, so nothing in spawnEnv (account key, vault values) reaches it.
+      let spawnCwd = workspace.projectDir
+      if (task._runAsAgent) {
+        ;({ cmd, args, cwd: spawnCwd } = sharedMachineGuard.isolate(cmd, args, spawnEnv))
+        spawnOptions = undefined
+        console.log(`[executor] shared machine: task ${task.id} from user ${task.user_id ?? '?'} runs as the agent user, with no keys`)
+      }
+
       // Timeout config (shared by both paths)
       const longRunningTypes = ['som_batch', 'enrich_batch', 'discover', 'som', 'inbox_scan']
       const isLongRunning = longRunningTypes.includes(task.type)
@@ -4938,7 +5109,7 @@ exit 1
       if (this.tmux.available && !task._vaultEnv) {
         let tmuxSession
         try {
-          tmuxSession = this.tmux.createForTask(task, cmd, args, spawnEnv, workspace.projectDir)
+          tmuxSession = this.tmux.createForTask(task, cmd, args, spawnEnv, spawnCwd)
         } catch (tmuxErr) {
           console.error(`[executor] tmux session creation failed, falling back to direct spawn: ${tmuxErr.message}`)
           // Fall through to direct spawn below
@@ -5070,7 +5241,7 @@ exit 1
       const stderrLines = []
       // ── Direct spawn path (fallback when tmux unavailable) ──
       const child = spawn(cmd, args, {
-        cwd: workspace.projectDir,
+        cwd: spawnCwd,
         env: spawnEnv,
         stdio: ['pipe', 'pipe', 'pipe'],
         // On Windows this carries windowsVerbatimArguments. Dropping it means node
@@ -5405,9 +5576,22 @@ exit 1
       }
     }
 
-    const inboxDir = path.join(os.homedir(), '.iris', 'hive', 'inbox')
+    // #195014 — the inbox lives outside the install folder, which an update swaps and a reinstall
+    // deletes. Refuse to write it anywhere else.
+    const inboxStore = require('../lib/hive-inbox-store')
+    const inboxDir = inboxStore.assertOutsideInstall(inboxStore.inboxDir(), inboxStore.installRoots())
     fs.mkdirSync(inboxDir, { recursive: true })
-    const manifestPath = path.join(inboxDir, '.manifest.jsonl')
+    const manifestPath = inboxStore.manifestPath(inboxDir)
+
+    // #194930 — the server keeps a message until this daemon confirms it and offers it again if
+    // the confirmation was lost, so the same task can arrive twice. One row per task.
+    if (task.id && inboxType !== 'job' && fs.existsSync(manifestPath)) {
+      const existing = require('../lib/hive-inbox-delivery').findInManifest(fs.readFileSync(manifestPath, 'utf-8'), task.id)
+      if (existing) {
+        console.log(`[hive-inbox] ${task.id} is already in the inbox — redelivery, not saved twice`)
+        return { ...existing, duplicate: true }
+      }
+    }
 
     const now = new Date()
     const timestamp = now.toISOString().replace(/[T:]/g, '-').replace(/\.\d+Z$/, '')
@@ -5499,7 +5683,7 @@ exit 1
         return
       }
     } else if (inboxType === 'link') {
-      const fileName = `${timestamp}_link.txt`
+      const fileName = `${timestamp}_${id}_link.txt` // #195014: the id, or two in one second share a file
       const fullPath = path.join(inboxDir, fileName)
       const content = `${config.url || msgText}\n${msgText !== (config.url || '') ? '\n' + msgText : ''}`
       fs.writeFileSync(fullPath, content.trim() + '\n')
@@ -5507,7 +5691,7 @@ exit 1
       savedFile = fileName
     } else {
       // Text
-      const fileName = `${timestamp}_message.txt`
+      const fileName = `${timestamp}_${id}_message.txt` // #195014: the id, or two in one second overwrite each other
       const fullPath = path.join(inboxDir, fileName)
       fs.writeFileSync(fullPath, msgText + '\n')
       sizeBytes = Buffer.byteLength(msgText, 'utf-8')
@@ -5522,6 +5706,9 @@ exit 1
       file: savedFile,
       type: inboxType,
       from_node: senderName,
+      // The sending ACCOUNT, as the server recorded it (#194930): messages from your own machines,
+      // a shared machine and a peer land in this one inbox, and this says which it was.
+      from_user: config.sender_account || null,
       received_at: now.toISOString(),
       size_bytes: sizeBytes,
       read: false,
@@ -5537,11 +5724,15 @@ exit 1
       // the body and this manifest row on first open. Absent/false behaves exactly as before,
       // so an older reader simply ignores it rather than breaking.
       burn: config.burn === true,
+      // #195014 — "clear" archives (restorable for 30 days) instead of deleting.
+      archived_at: null,
     }
     fs.appendFileSync(manifestPath, JSON.stringify(entry) + '\n')
     console.log(`[hive-inbox] Saved ${inboxType} from ${senderName}: ${savedFile}`)
 
-    // Phase 4: Auto-prune old items (>14 days) — runs after every save
+    // Housekeeping after every save. No longer "delete everything older than 14 days" (#195014):
+    // messages are kept; only archived rows past their 30-day restore window, and received FILE
+    // bytes past 14 days, are removed.
     this._pruneHiveInbox(inboxDir, manifestPath)
 
     // Return the saved entry so callers can deep-link the notification
@@ -5550,34 +5741,14 @@ exit 1
   }
 
   /**
-   * Remove inbox items older than 14 days. Runs after every inbox save
-   * and on daemon startup (called from constructor or first task).
+   * Inbox housekeeping (#195014): see lib/hive-inbox-store.js prune(). Messages are never
+   * removed for their age; archived ones are, once past the 30-day restore window.
    */
-  _pruneHiveInbox (inboxDir, manifestPath) {
+  _pruneHiveInbox (inboxDir) {
     try {
-      if (!fs.existsSync(manifestPath)) return
-      const raw = fs.readFileSync(manifestPath, 'utf-8').trim()
-      if (!raw) return
-      const lines = raw.split('\n')
-      const cutoff = Date.now() - 14 * 24 * 60 * 60 * 1000
-      const keep = []
-      let pruned = 0
-      for (const line of lines) {
-        try {
-          const item = JSON.parse(line)
-          if (new Date(item.received_at).getTime() < cutoff) {
-            // Delete file from disk
-            const filePath = path.join(inboxDir, item.file)
-            try { if (fs.existsSync(filePath)) fs.unlinkSync(filePath) } catch {}
-            pruned++
-          } else {
-            keep.push(line)
-          }
-        } catch { keep.push(line) } // keep unparseable lines
-      }
-      if (pruned > 0) {
-        fs.writeFileSync(manifestPath, keep.join('\n') + (keep.length ? '\n' : ''))
-        console.log(`[hive-inbox] Pruned ${pruned} item(s) older than 14 days`)
+      const { removed, payloads } = require('../lib/hive-inbox-store').prune(inboxDir)
+      if (removed || payloads) {
+        console.log(`[hive-inbox] Removed ${removed} archived item(s) past the 30-day restore window; ${payloads} old file payload(s)`)
       }
     } catch (err) {
       console.warn(`[hive-inbox] Prune failed: ${err.message}`)
@@ -6069,4 +6240,4 @@ function decryptLegacyCbc(fullPath, safeName, config) {
   }
 }
 
-module.exports = { getCampaignConfigs, _resetCampaignConfigCache, ensureSomSessions, accountEnvForScripts, TaskExecutor, envelopeBind, openEnvelopeBuffers, ENVELOPE_VERSION, ensureScriptToken, resolveUserScriptBySlug, resolveUserScriptAssets, somConfigCandidates, getSomPreflightCheck, statusForExit, resolvePlaybookCwd }
+module.exports = { getCampaignConfigs, _resetCampaignConfigCache, resolveSomCampaign, fetchSomCampaignSwitches, ensureSomSessions, accountEnvForScripts, TaskExecutor, envelopeBind, openEnvelopeBuffers, ENVELOPE_VERSION, ensureScriptToken, resolveUserScriptBySlug, resolveUserScriptAssets, somConfigCandidates, getSomPreflightCheck, statusForExit, resolvePlaybookCwd, headedDisplayPrefix, INBOX_SCAN_ACCOUNT_TIMEOUT_MS }

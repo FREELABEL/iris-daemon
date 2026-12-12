@@ -96,8 +96,13 @@ const SESSIONS_PER_PROVIDER_LIMIT = 25
  *   - reportable      → the list AND both provider lists, [] meaning "checked, none". Omitting
  *                        them would read as an older daemon that cannot tell.
  */
-function sessionReportFields ({ reportable, sessions, truncated, unreachable } = {}) {
-  if (reportable !== true) return {}
+function sessionReportFields ({ reportable, sessions, truncated, unreachable, reason } = {}) {
+  // WHY nothing was reported (#195015). A Windows machine sat online for 55 days with its session
+  // list frozen and nothing anywhere said why — every refresh failed and was only logged. The reason
+  // travels on its own key, so `active_sessions` keeps its presence rule ("absent = no update").
+  if (reportable !== true) {
+    return typeof reason === 'string' && reason ? { sessions_unreported: { reason: reason.slice(0, 300), at: new Date().toISOString() } } : {}
+  }
   return {
     active_sessions: Array.isArray(sessions) ? sessions : [],
     sessions_truncated: Array.isArray(truncated) ? [...truncated] : [],
@@ -124,4 +129,28 @@ function carryUnreachable (previous, unreachable, now = Date.now()) {
     .map((r) => ({ ...r, ...sessionActivity({ updated_at: r.updated_at, waiting: r.waiting }, now), carried: true }))
 }
 
-module.exports = { carryUnreachable, deriveSessionStatus, sessionActivity, ACTIVE_MS, IDLE_MS, SESSIONS_PER_PROVIDER_LIMIT, sessionReportFields }
+/**
+ * Where the session refresh asks the bridge (#195015).
+ *
+ * It asked `localhost`, while the bridge listens on 127.0.0.1 (BRIDGE_BIND_HOST). On Windows
+ * `localhost` resolves to ::1 first, and a Node without dual-stack fallback then gets ECONNREFUSED
+ * from every provider: every refresh was "could not reach anything", so the heartbeat omitted the
+ * list and the server kept the last one forever. And it read the port from A2A_PORT while the bridge
+ * listens on BRIDGE_PORT. Same host and the same port variable as the listener, now.
+ */
+function bridgeTarget (env = process.env) {
+  const bind = String(env.BRIDGE_BIND_HOST || '').trim()
+  const host = !bind || bind === '0.0.0.0' || bind === '::' || bind === 'localhost' ? '127.0.0.1' : bind
+  const port = parseInt(env.BRIDGE_PORT || env.A2A_PORT || '3200', 10)
+  return { host, port: Number.isInteger(port) && port > 0 ? port : 3200 }
+}
+
+/** One sentence for `sessions_unreported` from the per-provider failures of a refresh. */
+function unreportedReason (failures, target) {
+  const list = Array.isArray(failures) ? failures : []
+  if (!list.length) return null
+  const kinds = [...new Set(list.map((f) => f.why))]
+  return `could not ask the local bridge at ${target.host}:${target.port} for any provider (${kinds.join('; ')})`
+}
+
+module.exports = { bridgeTarget, unreportedReason, carryUnreachable, deriveSessionStatus, sessionActivity, ACTIVE_MS, IDLE_MS, SESSIONS_PER_PROVIDER_LIMIT, sessionReportFields }

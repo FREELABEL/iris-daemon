@@ -20,6 +20,7 @@ const os = require('os')
 const path = require('path')
 const { execFile } = require('child_process')
 const { tccDenialMessage } = require('../daemon/tcc-notice')
+const { queryViaIris, deniedEverywhere } = require('../lib/iris-store-read')
 
 function storePath() {
   if (process.env.IRIS_MAIL_DB) return process.env.IRIS_MAIL_DB
@@ -36,7 +37,7 @@ function storePath() {
   return path.join(base, 'V10', 'MailData', 'Envelope Index')
 }
 
-function query(sql) {
+function readLocal(sql) {
   return new Promise((resolve, reject) => {
     const db = storePath()
     if (!fs.existsSync(db)) {
@@ -45,18 +46,39 @@ function query(sql) {
     try {
       fs.accessSync(db, fs.constants.R_OK)
     } catch {
-      return reject(new Error(tccDenialMessage('Mail')))
+      return reject(Object.assign(new Error(tccDenialMessage('Mail')), { tcc: true }))
     }
     execFile('/usr/bin/sqlite3', ['-json', `file:${db}?immutable=1`, sql],
       { timeout: 20000, maxBuffer: 32 * 1024 * 1024 }, (err, stdout, stderr) => {
         if (err) {
           const msg = String(stderr || err.message).trim().split('\n').pop()
+          // fs.access can pass while macOS still refuses the open: the refusal shows up here.
+          if (/authorization denied|Operation not permitted|unable to open database/i.test(msg)) {
+            return reject(Object.assign(new Error(tccDenialMessage('Mail')), { tcc: true }))
+          }
           return reject(new Error(`Mail index query failed: ${msg}`))
         }
         try { resolve(stdout.trim() ? JSON.parse(stdout) : []) }
         catch (e) { reject(new Error(`Mail index returned unparseable output: ${e.message}`)) }
       })
   })
+}
+
+/**
+ * readLocal, and when macOS refuses this daemon, the same statement read by IRIS Desktop under its
+ * own Full Disk Access (lib/iris-store-read.js). Not with IRIS_MAIL_DB set: IRIS reads the real store.
+ */
+async function query(sql) {
+  try {
+    return await readLocal(sql)
+  } catch (e) {
+    if (!e.tcc || process.env.IRIS_MAIL_DB) throw e
+    try {
+      return await queryViaIris('mail', sql)
+    } catch (viaIris) {
+      throw deniedEverywhere(e.message, viaIris)
+    }
+  }
 }
 
 /** The search query. Pure, so the shape (ids included) is tested without a Mail index. */

@@ -102,3 +102,28 @@ test('tick restarts a dead tunnel with the recorded node, the node key, and logs
   assert.strictEqual(ka.tick().action, 'none')
   assert.strictEqual(calls.length, 1)
 })
+
+// #194957: a runner started before the daemon updated it is replaced once, then left alone.
+test('replaceStale stops a runner older than its code on disk, and never a current one', () => {
+  const fs = require('fs'); const os = require('os'); const path = require('path')
+  const { TunnelKeepAlive } = require('../daemon/tunnel-keepalive')
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ka-stale-'))
+  const relayDir = path.join(home, '.iris', 'bridge', 'relay'); fs.mkdirSync(relayDir, { recursive: true })
+  const runner = path.join(relayDir, 'tunnel.js'); fs.writeFileSync(runner, '//'); fs.writeFileSync(path.join(relayDir, 'client.js'), '//')
+  const tdir = path.join(home, '.iris', 'tunnels', 'box'); fs.mkdirSync(tdir, { recursive: true })
+  const pidFile = path.join(tdir, 'tunnel.pid')
+  const { spawn } = require('child_process')
+  const victim = spawn(process.execPath, ['-e', 'setTimeout(()=>{}, 30000)'], { stdio: 'ignore' })
+  try {
+    fs.writeFileSync(pidFile, String(victim.pid))
+    const ka = new TunnelKeepAlive({ home, getApiBase: () => '', getKey: () => '', log: () => {} })
+    const s = { enabled: true, tunnel: { name: 'box', runner } }
+    const past = new Date(Date.now() - 60000)
+    fs.utimesSync(runner, past, past); fs.utimesSync(path.join(relayDir, 'client.js'), past, past)
+    assert.strictEqual(ka.replaceStale('box', s), false, 'code older than the runner: left alone')
+    const later = new Date(Date.now() + 60000)
+    fs.utimesSync(runner, later, later)
+    assert.strictEqual(ka.replaceStale('box', s), true, 'code newer than the runner: replaced')
+    assert.strictEqual(fs.existsSync(pidFile), false)
+  } finally { try { victim.kill('SIGKILL') } catch {} }
+})

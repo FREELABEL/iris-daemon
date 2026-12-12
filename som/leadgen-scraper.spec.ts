@@ -353,6 +353,11 @@ test(`Leadgen — ${CAMPAIGN_LABEL} (${DISCOVERY_MODE})`, async ({ page, context
       source_post_url: TARGET_URL || targetUrl,
       ...(profile.rawMetadata?.followers ? { ig_followers: profile.rawMetadata.followers } : {}),
       ...(profile.rawMetadata?.bio ? { ig_bio: profile.rawMetadata.bio } : {}),
+      // From the comment data itself, no profile visit (#196154). Booleans only when Instagram said so.
+      ...(profile.rawMetadata?.fullName ? { ig_display_name: profile.rawMetadata.fullName } : {}),
+      ...(typeof profile.rawMetadata?.isVerified === 'boolean' ? { ig_verified: profile.rawMetadata.isVerified } : {}),
+      ...(typeof profile.rawMetadata?.isPrivate === 'boolean' ? { ig_private: profile.rawMetadata.isPrivate } : {}),
+      ...(profile.rawMetadata?.userId ? { ig_user_id: profile.rawMetadata.userId } : {}),
       ...importMeta,
     },
   }}); // close return + map

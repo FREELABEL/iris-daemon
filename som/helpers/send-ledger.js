@@ -25,11 +25,13 @@ const MAX_QUEUE = 5000 // oldest dropped past this: the queue is a buffer, not a
 const MAX_AGE_MS = 14 * 24 * 3600 * 1000
 const STALE_CLAIM_MS = 10 * 60 * 1000
 
-// Journal outcomes (lead-outcome.js / dm-guard.js) -> server statuses. 'delivered-unknown' pressed
-// send and may have arrived, so it spends the cap like a send; 'dry-run' never leaves the machine.
+// Journal outcomes (lead-outcome.js / dm-guard.js) -> server statuses. 'sent' is confirmed: the thread
+// was read back and our message was in it (#192164). 'delivered-unknown' pressed send and may have
+// arrived but was not found: the server stores it as 'unconfirmed', which spends the cap like a send
+// and is never counted as confirmed. 'dry-run' never leaves the machine.
 const STATUS = {
   sent: 'sent',
-  'delivered-unknown': 'sent',
+  'delivered-unknown': 'unconfirmed',
   failed: 'failed',
   undeliverable: 'undeliverable',
   skipped: 'skipped',

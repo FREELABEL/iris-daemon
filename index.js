@@ -60,6 +60,11 @@ app.use((req, res, next) => {
 
 const PORT = process.env.BRIDGE_PORT || 3200
 
+// Windows has no HOME (it has USERPROFILE), and 31 routes here build paths from process.env.HOME:
+// `path.join(undefined, '.claude', …)` throws, the route answers { sessions: [] }, and a Windows
+// machine reported no Claude Code or OpenCode sessions at all (#195015). The user's home, once.
+if (!process.env.HOME) process.env.HOME = require('os').homedir()
+
 // ─── Auth — protect mutating endpoints with auto-generated token ───
 const { bridgeAuth, getToken, TOKEN_PATH } = require('./lib/bridge-auth')
 // Repeat TCC denials collapse to one block per process here rather than per call site —
@@ -74,6 +79,10 @@ const { logDriverError } = require('./daemon/tcc-notice')
 // that carries client machines, so that gap was one command from being live.
 const { OPEN_PATHS, OPEN_PREFIXES } = require('./lib/bridge-auth-policy')
 const mailCompose = require('./lib/mail-compose')
+// On a shared IRIS machine (IRIS_DAEMON_LOCAL_UIDS, set by the image) a local caller must ALSO be
+// this process's own OS user: the agent runs as iris-agent and gets GET /health only, even on the
+// open paths and even if a bridge token ever leaked to it (#195839). A no-op everywhere else.
+app.use(require('./daemon/local-peer').guard())
 app.use(bridgeAuth({ openPaths: OPEN_PATHS, openPrefixes: OPEN_PREFIXES }))
 
 // Full paths to CLIs (avoids PATH issues in subprocess)
@@ -102,7 +111,9 @@ try { require('./lib/version-manifest').running() } catch { /* reports unknown *
 // instead of the notification dead-ending in Script Editor (#133850).
 // All routes are protected by bridgeAuth (X-Bridge-Key) via the global
 // middleware above; CORS + PNA headers allow the cloud origin to reach them.
-const HIVE_INBOX_DIR = path.join(process.env.HOME, '.iris', 'hive', 'inbox')
+// #195014 — outside the install folder (an update swaps ~/.iris/bridge, a reinstall deletes it).
+const hiveInboxStore = require('./lib/hive-inbox-store')
+const HIVE_INBOX_DIR = hiveInboxStore.inboxDir(process.env.HOME)
 const HIVE_INBOX_MANIFEST = path.join(HIVE_INBOX_DIR, '.manifest.jsonl')
 
 function readHiveInboxManifest () {
@@ -143,13 +154,17 @@ app.get('/hive/ui', (req, res) => {
 
 app.get('/hive/inbox', (req, res) => {
   try {
-    let items = readHiveInboxManifest().reverse() // newest first
+    // Archived (cleared) items are hidden unless asked for: ?archived=1 (only them) or ?archived=all.
+    const wantArchived = req.query.archived === 'all' ? 'all' : (req.query.archived === '1' || req.query.archived === 'true')
+    const all = readHiveInboxManifest()
+    const visible = all.filter((i) => wantArchived === 'all' ? true : wantArchived ? !!i.archived_at : !i.archived_at)
+    let items = visible.slice().reverse() // newest first
     if (req.query.unread === '1' || req.query.unread === 'true') {
       items = items.filter((i) => !i.read)
     }
     const limit = parseInt(req.query.limit || '100', 10)
-    const unreadCount = readHiveInboxManifest().filter((i) => !i.read).length
-    res.json({ items: items.slice(0, limit), count: items.length, unread: unreadCount, node: process.env.HIVE_NODE_NAME || null })
+    const unreadCount = all.filter((i) => !i.read && !i.archived_at).length
+    res.json({ items: items.slice(0, limit), count: items.length, unread: unreadCount, archived: all.filter((i) => i.archived_at).length, node: process.env.HIVE_NODE_NAME || null })
   } catch (err) {
     res.status(500).json({ error: err.message })
   }
@@ -190,6 +205,56 @@ app.post('/hive/inbox/:id/read', (req, res) => {
     res.status(500).json({ error: err.message })
   }
 })
+
+// Clear = ARCHIVE (#195014): here and on the server, restorable for 30 days. Nothing is deleted.
+// Body: {ids?: [...], all?: true}. Without ids it clears everything.
+app.post('/hive/inbox/clear', async (req, res) => {
+  try {
+    const which = req.body && Array.isArray(req.body.ids) && req.body.ids.length ? { ids: req.body.ids } : { all: true }
+    const hit = hiveInboxStore.archive(HIVE_INBOX_DIR, which)
+    const server = await hiveInboxServer('archive', hit, which.all)
+    res.json({ ok: true, archived: hit.length, server, restorable_days: hiveInboxStore.RESTORE_WINDOW_DAYS })
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// Undo a clear: everything archived in the last 30 days (or the given ids).
+app.post('/hive/inbox/restore', async (req, res) => {
+  try {
+    const which = req.body && Array.isArray(req.body.ids) && req.body.ids.length ? { ids: req.body.ids } : { all: true }
+    const hit = hiveInboxStore.restore(HIVE_INBOX_DIR, which)
+    const server = await hiveInboxServer('unarchive', hit, which.all)
+    res.json({ ok: true, restored: hit.length, server })
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// Re-pull the server's history for this machine now (the daemon also does it at start).
+app.post('/hive/inbox/sync', async (req, res) => {
+  try {
+    const cloud = embeddedDaemon && embeddedDaemon.cloud
+    if (!cloud) return res.status(503).json({ error: 'The daemon is not connected to the server' })
+    res.json(await hiveInboxStore.syncFromServer(cloud, HIVE_INBOX_DIR))
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+/** Mirror a local clear/restore on the server, through the embedded daemon's node key. */
+async function hiveInboxServer (action, rows, all) {
+  const cloud = embeddedDaemon && embeddedDaemon.cloud
+  if (!cloud) return { ok: false, reason: 'not connected — sent on the next daemon start' }
+  try {
+    const taskIds = rows.map((r) => r.task_id).filter(Boolean)
+    if (!all && !taskIds.length) return { ok: true, changed: 0 }
+    const r = await cloud.post(`/api/v6/node-agent/inbox/${action}`, all ? { all: true } : { task_ids: taskIds })
+    return { ok: true, changed: r && (r.archived ?? r.unarchived) }
+  } catch (e) {
+    return { ok: false, reason: e.message }
+  }
+}
 
 // ─── Messaging Bot State ────────────────────────────────────────
 
@@ -3393,7 +3458,10 @@ app.post('/api/sessions/opencode', async (req, res) => {
 // the same machine. Spawning a CLI to talk to a process that is already listening was the whole
 // defect. `POST /session/:id/message` with noReply persists a real user message AND fires
 // message.updated on the bus, in milliseconds, with no model turn and no tokens.
-const IRIS_LISTENER_CMD = "lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | grep -i iris | awk '{print $9}'"
+// Stock OpenCode's servers too (#195015): they were never found unless they sat on :4096, so their
+// sessions were missed or — worse — read only through an IRIS store. Every candidate is still
+// verified by its answer (JSON, matching id), so a wider net cannot deliver to the wrong process.
+const IRIS_LISTENER_CMD = "lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | grep -iE 'iris|opencode' | awk '{print $9}'"
 
 function parseListenerPorts(stdout) {
   return [...new Set(String(stdout || '')
@@ -3954,9 +4022,43 @@ app.post('/api/sessions/acp/:id/answer', async (req, res) => {
   return out
 })
 
+// ─── Stop a running session, through its own harness's interrupt (#194307) ─────────────────────
+// A shared room's Stop. Esc in the Claude Code pane, the opencode engine's abort, the ACP holder's
+// cancel — never a process kill. Behind the global bridgeAuth like every other /api route.
+app.post('/api/sessions/:provider/:id/abort', async (req, res) => {
+  const { abortSession } = require('./lib/session-abort')
+  const { execFileSync } = require('child_process')
+  const acp = require('./lib/acp-sessions')
+  const out = await abortSession({
+    fs,
+    home: process.env.HOME,
+    kill: (pid, sig) => process.kill(pid, sig),
+    ps: () => execFileSync('ps', ['-A', '-o', 'pid=', '-o', 'ppid='], { encoding: 'utf8', timeout: 5000 }),
+    tmux: (args) => execFileSync('tmux', args, { encoding: 'utf8', timeout: 5000 }),
+    findServer: (sid) => findLiveSessionServer(sid),
+    engineHeaders: (url) => require('./lib/engine-auth').engineHeaders(url),
+    findHolder: (sid) => acp.findHolder(fs, process.env.HOME, sid),
+    callHolder: acp.callHolder,
+    fetch
+  }, req.params.provider, req.params.id)
+  console.log(`[${req.params.provider}] abort ${String(req.params.id).slice(-8)} -> ${out.status} ${out.body.stopped || out.body.error}`)
+  res.status(out.status).json(out.body)
+})
+
 app.get('/api/sessions/acp/:id/history', async (req, res) => {
   const limit = Math.max(1, Math.min(parseInt(req.query.limit, 10) || 60, 200))
   await forwardToAcpHolder(req, res, 'GET', `/history?limit=${limit}`)
+})
+
+// The coding-agent registry (#194315): the one table of agents, aliases and what IRIS can do with
+// each, for the CLI and Desktop to read instead of keeping their own. No paths from this machine.
+app.get('/api/coding-agents', (req, res) => {
+  try {
+    res.json(require('./lib/coding-agents').publicView())
+  } catch (err) {
+    // A registry that does not load is a fault to show, not an empty list.
+    res.status(500).json({ error: err.message })
+  }
 })
 
 app.get('/api/sessions/codex', (req, res) => {
@@ -3966,6 +4068,18 @@ app.get('/api/sessions/codex', (req, res) => {
     res.json({ sessions: listCodexSessions(fs, process.env, limit) })
   } catch (err) {
     console.log(`[codex] List sessions failed: ${err.message}`)
+    res.json({ sessions: [], error: err.message })
+  }
+})
+
+// Grok Build sessions — read from $GROK_HOME/sessions. List-only, like Codex.
+app.get('/api/sessions/grok', (req, res) => {
+  try {
+    const { listGrokSessions } = require('./lib/grok-sessions')
+    const limit = Math.min(parseInt(req.query.limit) || 20, 100)
+    res.json({ sessions: listGrokSessions(fs, process.env, limit) })
+  } catch (err) {
+    console.log(`[grok] List sessions failed: ${err.message}`)
     res.json({ sessions: [], error: err.message })
   }
 })
@@ -4020,6 +4134,7 @@ const { extractSessionName, sessionTitle } = require('./lib/claude-session-name'
 // When a session last SPOKE. The file's mtime is NOT that — measured up to 721 minutes apart.
 const { lastMessageAtFromChunk, readTailChunk } = require('./lib/session-times')
 const { waitingFromChunk } = require('./lib/session-waiting')
+const { digestFor } = require('./lib/session-digest')
 const { waitingFromHold } = require('./lib/session-answer')
 const HOLD_DEPS = { fs, home: process.env.HOME, now: () => Date.now(), kill: (pid, sig) => process.kill(pid, sig) }
 
@@ -4204,11 +4319,14 @@ app.get('/api/sessions/claude-code', async (req, res) => {
           let cwd = null
           let gitBranch = null
           let model = null
+          let toolVersion = null
 
           for (const line of headLines) {
             const evt = tryJSON(line)
             if (!evt) continue
             if (evt.sessionId) sessionId = evt.sessionId
+            // Every transcript line carries the Claude Code build that wrote it (#195015).
+            if (typeof evt.version === 'string' && !toolVersion) toolVersion = evt.version
             if (evt.cwd && !cwd) cwd = evt.cwd
             if (evt.gitBranch && !gitBranch) gitBranch = evt.gitBranch
             if (evt.message && evt.message.model && !model) model = evt.message.model
@@ -4236,8 +4354,11 @@ app.get('/api/sessions/claude-code', async (req, res) => {
           // ...or from the answer hook's live hold, which is the ONLY place the question exists while
           // the hook holds it — Claude Code writes the tool_use to the transcript afterwards.
           const waiting = waitingFromHold(HOLD_DEPS, sessionId) || waitingFromChunk(tail)
+          // What it was for and where it ended, for Home's "Today" line (#194315). null when off or stale.
+          const digest = digestFor('claude', headLines.join('\n'), tail, lastMessageAt)
 
           sessions.push({
+            digest,
             session_id: sessionId,
             name: sessionName,
             project_path: projectPath,
@@ -4249,7 +4370,9 @@ app.get('/api/sessions/claude-code', async (req, res) => {
             touched_at: file.mtime.toISOString(),
             message_count: messageCount,
             waiting,
-            provider: 'claude_code'
+            provider: 'claude_code',
+            tool: 'claude_code',
+            tool_version: toolVersion
           })
         } catch (readErr) {
           // Skip unreadable files
@@ -4280,6 +4403,12 @@ app.get('/api/sessions/opencode', async (req, res) => {
   try {
     const ocDir = path.join(process.env.HOME, '.local', 'share', 'opencode', 'storage', 'session')
     const limit = parseInt(req.query.limit) || 50
+    // Who owns the shared opencode store on this machine (#195094) — existence checks only, once.
+    let sharedOwnerMemo
+    const sharedOwner = () => {
+      if (sharedOwnerMemo === undefined) { try { sharedOwnerMemo = require('./lib/agent-sessions').sharedStoreOwner() } catch { sharedOwnerMemo = null } }
+      return sharedOwnerMemo
+    }
     const sessions = []
 
     // Scan all project dirs for session JSON files (the 1.3.x CLI store). A machine with only
@@ -4334,6 +4463,10 @@ app.get('/api/sessions/opencode', async (req, res) => {
             updated_at: data.time && data.time.updated ? new Date(data.time.updated).toISOString() : null,
             message_count: messageCount,
             provider: 'opencode',
+            // Whose session (#195015, #195094): an IRIS-marked build, else whichever of IRIS and stock
+            // OpenCode is installed here — both write this shared store. null when both are.
+            tool: require('./lib/agent-sessions').toolOfOpencodeRow({ version: data.version, store: path.dirname(path.dirname(ocDir)) }, undefined, { shared: sharedOwner() }),
+            tool_version: typeof data.version === 'string' && data.version ? data.version : null,
             summary: data.summary || null,
             parent_id: data.parentID || null
           })
@@ -4348,7 +4481,7 @@ app.get('/api/sessions/opencode', async (req, res) => {
     // the running servers report what is live and any store not under ~/.iris/accounts.
     timer.mark('read_files')
     const { listDesktopSessions } = require('./lib/desktop-sessions')
-    const desktop = listDesktopSessions({ limit, readGitBranch })
+    const desktop = listDesktopSessions({ limit, readGitBranch, shared: sharedOwner() })
     timer.mark('desktop_sqlite')
     const { listServerSessions, mergeSessionRows } = require('./lib/server-sessions')
     const servers = await sessionServerCandidatesAsync()
@@ -4359,6 +4492,14 @@ app.get('/api/sessions/opencode', async (req, res) => {
     const refusedField = () => (refused.length ? { servers_refused: refused } : {})
     const fromServers = await listServerSessions({ servers, fetchJson: askServer, limit })
     timer.mark('ask_servers')
+    // Which servers are IRIS and which stock OpenCode (#195015): published IRIS records, else the
+    // server's own version. A server row whose session carried no version takes its server's tool.
+    const { engineVersions } = require('./lib/server-sessions')
+    const { identifyEngines } = require('./lib/agent-sessions')
+    const engines = identifyEngines({ published: require('./lib/engine-auth').publishedEngines(), health: await engineVersions({ servers, fetchJson: askServer }) })
+    const engineTool = new Map(engines.map((e) => [e.url, e.tool]))
+    for (const r of fromServers.rows) if (!r.tool && engineTool.has(r.server)) r.tool = engineTool.get(r.server)
+    timer.mark('identify_engines')
     // Freshest row wins per id, gaps filled from the others.
     const page = mergeSessionRows(mergeSessionRows(sessions, desktop), fromServers.rows, limit)
 
@@ -4382,10 +4523,10 @@ app.get('/api/sessions/opencode', async (req, res) => {
       const pending = await pendingBySession({ servers, directories: recentDirs, fetchJson: askServer })
       timer.mark('pending_questions')
       for (const s of page) { const p = pending.get(s.session_id); if (p) s.waiting = p.waiting }
-      return finish({ sessions: page, activity_checked: { servers: live.servers, directories: live.directories, errors: live.errors }, servers_answered: fromServers.answered, ...refusedField() })
+      return finish({ sessions: page, engines, activity_checked: { servers: live.servers, directories: live.directories, errors: live.errors }, servers_answered: fromServers.answered, ...refusedField() })
     }
 
-    finish({ sessions: page, servers_answered: fromServers.answered, ...refusedField() })
+    finish({ sessions: page, engines, servers_answered: fromServers.answered, ...refusedField() })
   } catch (err) {
     console.log(`[opencode] List sessions failed: ${err.message}`)
     finish({ sessions: [], error: err.message })

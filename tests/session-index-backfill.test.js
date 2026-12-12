@@ -29,7 +29,8 @@ test('asks every provider for its whole list, not the heartbeat 25', async () =>
   assert.deepStrictEqual(asked, [
     '/api/sessions/claude-code?limit=1000&counts=0',
     '/api/sessions/opencode?limit=1000&counts=0',
-    '/api/sessions/codex?limit=1000&counts=0'
+    '/api/sessions/codex?limit=1000&counts=0',
+    '/api/sessions/grok?limit=1000&counts=0'
   ])
 })
 
@@ -81,7 +82,7 @@ test('runs once when due, then waits a day — or 30 minutes after a failure', a
   assert.strictEqual(await ok.maybeRun(), null) // not before the first delay
   t = 1000
   assert.ok(await ok.maybeRun())
-  assert.strictEqual(calls, 3)
+  assert.strictEqual(calls, 4)
   t += EVERY_MS - 1
   assert.strictEqual(await ok.maybeRun(), null) // a day has not passed
   t += 1
@@ -102,7 +103,7 @@ test('never runs twice at once', async () => {
   assert.strictEqual(await b.maybeRun(), null)
   release()
   await first
-  assert.strictEqual(calls, 3)
+  assert.strictEqual(calls, 4)
 })
 
 test('a slow machine is given time, and is not re-scanned twice an hour (#191302)', () => {
@@ -122,6 +123,6 @@ test('the log says how long the pass took', async () => {
     firstDelayMs: 0
   })
   const report = await b.maybeRun()
-  assert.strictEqual(report.durationMs, 99000)
-  assert.match(lines[0], / in 99s/)
+  assert.strictEqual(report.durationMs, 132000)
+  assert.match(lines[0], / in 132s/)
 })

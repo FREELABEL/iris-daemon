@@ -1,0 +1,18 @@
+{
+  "name": "builder",
+  "version": 1,
+  "title": "Builder",
+  "description": "For building things: app, page and script playbooks, and a small app to start from.",
+  "files": [
+    "base",
+    "builder"
+  ],
+  "playbooks": [
+    "getting-started-with-iris",
+    "build-your-own-app",
+    "genesis-sdk",
+    "hive-scripts",
+    "architecture-review"
+  ],
+  "agents": []
+}

@@ -16,6 +16,7 @@ const os = require('os')
 const path = require('path')
 const { execFile } = require('child_process')
 const { tccDenialMessage } = require('../daemon/tcc-notice')
+const { queryViaIris, deniedEverywhere } = require('../lib/iris-store-read')
 
 /** Apple stores message dates as NANOseconds since 2001-01-01 (older rows: seconds). */
 const APPLE_EPOCH_OFFSET = 978307200
@@ -32,7 +33,7 @@ function toDate(raw) {
   return new Date((secs + APPLE_EPOCH_OFFSET) * 1000)
 }
 
-function query(sql) {
+function readLocal(sql) {
   return new Promise((resolve, reject) => {
     const db = storePath()
     if (!fs.existsSync(db)) {
@@ -41,18 +42,39 @@ function query(sql) {
     try {
       fs.accessSync(db, fs.constants.R_OK)
     } catch {
-      return reject(new Error(tccDenialMessage('Messages')))
+      return reject(Object.assign(new Error(tccDenialMessage('Messages')), { tcc: true }))
     }
     execFile('/usr/bin/sqlite3', ['-json', `file:${db}?immutable=1`, sql],
       { timeout: 20000, maxBuffer: 32 * 1024 * 1024 }, (err, stdout, stderr) => {
         if (err) {
           const msg = String(stderr || err.message).trim().split('\n').pop()
+          // fs.access can pass while macOS still refuses the open: the refusal shows up here.
+          if (/authorization denied|Operation not permitted|unable to open database/i.test(msg)) {
+            return reject(Object.assign(new Error(tccDenialMessage('Messages')), { tcc: true }))
+          }
           return reject(new Error(`Messages store query failed: ${msg}`))
         }
         try { resolve(stdout.trim() ? JSON.parse(stdout) : []) }
         catch (e) { reject(new Error(`Messages store returned unparseable output: ${e.message}`)) }
       })
   })
+}
+
+/**
+ * readLocal, and when macOS refuses this daemon, the same statement read by IRIS Desktop under its
+ * own Full Disk Access (lib/iris-store-read.js). Not with IRIS_IMESSAGE_DB set: IRIS reads the real store.
+ */
+async function query(sql) {
+  try {
+    return await readLocal(sql)
+  } catch (e) {
+    if (!e.tcc || process.env.IRIS_IMESSAGE_DB) throw e
+    try {
+      return await queryViaIris('imessage', sql)
+    } catch (viaIris) {
+      throw deniedEverywhere(e.message, viaIris)
+    }
+  }
 }
 
 /** Recent conversations, most-recently-active first. */

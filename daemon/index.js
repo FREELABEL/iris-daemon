@@ -31,7 +31,9 @@ const { Heartbeat } = require('./heartbeat')
 const { probePermissions } = require('./permission-probe')
 const { tmuxPolicy } = require('./tmux-manager')
 const { detectTailscaleIp } = require('./tailscale-address')
-const { healNodeKey, isRejectedKey } = require('./node-key-heal')
+const { healNodeKey, pickUpNodeKey, isRejectedKey } = require('./node-key-heal')
+const { NodeAccess, SYNC_MS: ACCESS_SYNC_MS } = require('./node-access')
+const { MachineKeyClaimer, mentionsInvalidMachineKey } = require('../lib/machine-key')
 const { deriveSessionStatus, sessionActivity, sessionReportFields, SESSIONS_PER_PROVIDER_LIMIT } = require('./session-status')
 const { sessionLabel } = require('./session-label')
 const { LoopLiveness } = require('./loop-liveness')
@@ -45,11 +47,13 @@ const { detectProfile, getCachedProfile } = require('./hardware-profile')
 const { LocalModelReporter, resolveLocalLlmConfig } = require('./local-llm')
 const { InferenceEndpoint } = require('./inference-endpoint')
 const { TunnelKeepAlive } = require('./tunnel-keepalive')
+const { PhoneEndpoint, readSettings: readPhoneSettings } = require('./phone-endpoint')
 const { MeshLlmSupervisor } = require('./mesh-llm-supervisor')
 const { startDeviceProbe, getDeviceReport } = require('./device-capabilities')
 const { IrisA2AExecutor, buildAgentCard } = require('./a2a-executor')
 const { runScript, clampTimeout } = require('./script-runner')
 const { tccFixOneLine } = require('./tcc-notice')
+const { cliBootstrapCommand, cliBootstrapEnv, redact } = require('./cli-bootstrap')
 const { ensureChromiumInstalled, chromiumInstalled } = require('../lib/playwright-setup')
 const { execSync, spawn } = require('child_process')
 const fs = require('fs')
@@ -306,6 +310,36 @@ class Daemon {
       if (typeof this._atlasSyncTimeout.unref === 'function') this._atlasSyncTimeout.unref()
     }
 
+    // Step 0b3b: Shared space on disk (epic #195776) — keep ~/iris-space matching the projects the
+    // server lists for this machine: pull each, delete each project folder that came off (it came off
+    // because someone here can no longer see it). Runs the CLI's `iris hive space sync <this node>`
+    // every IRIS_SPACE_SYNC_SECONDS (default 120); never overlaps itself; waits for a node id.
+    // Off with IRIS_SPACE_SYNC=0.
+    if (process.env.IRIS_SPACE_SYNC !== '0' && !this._spaceSyncInterval) {
+      const every = Math.max(60, Number(process.env.IRIS_SPACE_SYNC_SECONDS) || 120) * 1000
+      let lastError = null
+      const runSpaceSync = () => {
+        if (this._spaceSyncRunning || !this.nodeId) return
+        this._spaceSyncRunning = true
+        require('../lib/space-sync').runOnce({ nodeId: this.nodeId })
+          .then((r) => {
+            this._spaceSyncReport = r
+            const err = r.error || r.skipped || null
+            // Say a failure once, not every two minutes; say it again when it changes.
+            if (err && err !== lastError) console.warn(`[space-sync] ${err}`)
+            if (mentionsInvalidMachineKey(err) && this.machineKey) this.machineKey.claim('the space sync was refused').catch(() => {})
+            lastError = err
+            if (r.removed && r.removed.length) console.log(`[space-sync] took off project(s) ${r.removed.join(', ')}: no longer on this machine`)
+            if (r.failed && r.failed.length) console.warn(`[space-sync] could not pull project(s) ${r.failed.join(', ')}`)
+          })
+          .catch((e) => console.warn(`[space-sync] run failed: ${e.message}`))
+          .finally(() => { this._spaceSyncRunning = false })
+      }
+      this._spaceSyncTimeout = setTimeout(runSpaceSync, 90 * 1000)
+      this._spaceSyncInterval = setInterval(runSpaceSync, every)
+      if (typeof this._spaceSyncTimeout.unref === 'function') this._spaceSyncTimeout.unref()
+    }
+
     // Step 0b4: Vault copies on drives (#193363) — when a drive is plugged in, catch up the vault
     // copies on it (`iris vault auto run`), and once a day rebuild lost copies on the vault's own
     // spares (`iris vault heal --auto`). The CLI does the work; this only notices mounts. Never
@@ -393,6 +427,13 @@ class Daemon {
 
     // Step 1c: Check for bridge daemon updates (non-blocking)
     this._checkBridgeUpdate().catch(() => {})
+
+    // Step 1d (#195014): re-sync the local Hive inbox from the server's message history. A
+    // reinstall, a wiped ~/.iris or a new install on this node gets every message back. Non-blocking;
+    // an unreachable server leaves the local inbox as it is. Off with IRIS_INBOX_SYNC=0.
+    if (process.env.IRIS_INBOX_SYNC !== '0') {
+      this._syncHiveInbox().catch(() => {})
+    }
 
     // Step 2: Connect to Pusher
     const pusherKey = heartbeatResult.pusher_key || this.config.pusherKey
@@ -526,6 +567,47 @@ class Daemon {
       console.error(`[inference] not started: ${e.message}`)
       this.inference = null
     }
+    // IRIS Desktop on this machine, for the owner's iPhone app, through its own relay tunnel (#194511).
+    // Off unless ~/.iris/phone.json says so; checks an hp1 token signed with the node key (read live),
+    // refuses everything while "Allow access to this computer" is off, restarts its tunnel like #192752.
+    // Who may still use this machine (#195843): fetched now and every 60 s with the node key; the phone
+    // gate refuses a removed member's pass and closes what they still have open. A 401 here is a
+    // rotated node key, picked up without a restart.
+    this.access = new NodeAccess({
+      getNodeId: () => this.nodeId,
+      request: (p) => this.cloud.get(p),
+      onKeyRejected: () => this._pickUpNodeKey('access list')
+    })
+    // The machine's own limited key (#195866): collect a re-minted one with the node key — now (a
+    // rotation may have happened while the daemon was down), after a node-key rotation is picked up,
+    // and whenever a script or the space sync reports invalid_machine_key. Only on an IRIS machine.
+    this.machineKey = new MachineKeyClaimer({
+      getNodeId: () => this.nodeId,
+      request: (p) => this.cloud.post(p, {})
+    })
+    this.cloud.onInvalidMachineKey = () => { this.machineKey.claim('the machine key was refused').catch(() => {}) }
+    this.machineKey.claim('start').catch(() => {})
+    const accessTick = () => this.access.sync().then(() => { if (this.phone) this.phone.dropRemoved() }).catch(() => {})
+    accessTick()
+    this._accessTimer = setInterval(accessTick, ACCESS_SYNC_MS)
+    if (this._accessTimer.unref) this._accessTimer.unref()
+    try {
+      this.phone = new PhoneEndpoint({ getKey: () => this.config.apiKey, getNodeId: () => this.nodeId, access: this.access, keyRevoked: () => !!this._nodeKeyRejected })
+      this.phoneTunnel = new TunnelKeepAlive({
+        getApiBase: () => this.config.apiUrl,
+        getKey: () => this.config.apiKey,
+        readSettings: readPhoneSettings,
+        enableHint: 'turn phone access on again (it records the tunnel in ~/.iris/phone.json)',
+        log: (m) => console.log(`[phone] ${m}`)
+      })
+      const phoneTick = () => { this.phone.tick(); this.phoneTunnel.tick() }
+      phoneTick()
+      this._phoneTimer = setInterval(phoneTick, 15000)
+      if (this._phoneTimer.unref) this._phoneTimer.unref()
+    } catch (e) {
+      console.error(`[phone] not started: ${e.message}`)
+      this.phone = null
+    }
     this.heartbeat.getStateCallback = () => ({
       capacity: this.resourceMonitor ? this.resourceMonitor.getCapacity() : null,
       // Re-sent on EVERY heartbeat, not just at registration. Sending it once at startup
@@ -572,6 +654,7 @@ class Daemon {
         sessions: this._sessionsReportable === true ? this._getLocalSessions() : [],
         truncated: this._cachedSessionsTruncated,
         unreachable: this._cachedSessionsUnreachable,
+        reason: this._sessionsUnreportedReason || (this._sessionsReportable === true ? null : 'the first session refresh has not finished yet'),
       }),
       session_capabilities: this._getSessionCapabilities(),
       // Which LOCAL DATA SOURCES this machine can actually serve right now, with a
@@ -593,6 +676,9 @@ class Daemon {
       // commit also rides inside it as build metadata ("2.0.0+<sha>[.drift]") — visible in the
       // fleet with no server change.
       ...versionFields(),
+      // Background auto-update (#195099): on or off, last check, last result (from → to). The hub
+      // keeps only whitelisted keys; until this one is, it is visible locally (iris hive doctor).
+      ...(this.autoUpdate ? { daemon_auto_update: this.autoUpdate.report() } : {}),
       // Separate from the package version on purpose: this is the CONTRACT version for what
       // the daemon can serve. Bump it when capabilities change, so the cloud can answer "is
       // this node new enough for X" without string-comparing release numbers.
@@ -607,6 +693,13 @@ class Daemon {
       task_capabilities: (() => {
         try {
           return {
+            // #194307: a shared room's Stop. Advertised so the cloud only sends session_abort to
+            // a daemon that implements it — an older one would run its prompt as a shell command.
+            session_abort: true,
+            // #195950: can run rented IRIS machines as local containers (docker answers here).
+            machine_host: require('./machine-host-task').capability(),
+            // #195965: can give a machine an encrypted /data (helper installed, sudo allows it).
+            machine_host_encrypted: require('./machine-host-task').encryptedCapability(),
             browser_use: require('./browser-use-task').browserUseCapability(),
             // #187922: the type plus which desktops this node can bring up (own / Lume VM / container).
             ...require('./computer-use-task').computerUseCapabilities()
@@ -622,6 +715,11 @@ class Daemon {
       disk_encryption: (() => {
         try { return require('../lib/disk-encryption').diskEncryptionReport() } catch { return null }
       })(),
+      // Does this node come back after a restart with nobody logged in (#196061)? A macOS
+      // LaunchAgent waits for a login; Linux needs linger for a user unit. And is this Mac backed
+      // up (#195977)? Both from an hourly cache, never probed here; omitted until the first lands.
+      ...((() => { try { const b = require('../lib/boot-start').heartbeatField(); return b === undefined ? {} : { boot_start: b } } catch { return {} } })()),
+      ...((() => { try { const b = require('../lib/backup-report').heartbeatField(); return b === undefined ? {} : { backup: b } } catch { return {} } })()),
       // Encrypted vaults on this node: names, bloq, locked, size. Never contents or file names.
       encrypted_vaults: require('../lib/encrypted-vault').heartbeatReport(),
       bridge_capabilities: (() => {
@@ -646,6 +744,10 @@ class Daemon {
       // Whether this machine serves its models to the owner's gateway, and where (#191176). Sent
       // when off too ({enabled:false}): the hub keeps a stale report for an absent key.
       ...(this.inference && this.inference.report() ? { inference: this.inference.report() } : {}),
+      // Whether the owner's phone can reach IRIS Desktop here, and where (#194511). Explicit when off.
+      ...(this.phone ? { phone: this.phone.report() } : {}),
+      // What the phone gate enforces (#195843): whether the platform's access list has arrived.
+      ...(this.access ? { access: this.access.report() } : {}),
       // The last worktree sweep (#188702): how many, whether over the cap, why the rest were kept.
       ...(this._worktreeReport ? { worktrees: this._worktreeReport } : {}),
       // What each live session's worktree has touched (#193188): the server compares sessions
@@ -653,6 +755,8 @@ class Daemon {
       // Omitted until the first scan lands; the server then keeps what it had.
       ...(Array.isArray(this._workFilesReport) ? { work_files: this._workFilesReport } : {}),
       ...(this._atlasSyncReport ? { atlas_sync: this._atlasSyncReport } : {}),
+      // The last shared-space sync (epic #195776): projects on disk, any taken off, any that failed.
+      ...(this._spaceSyncReport ? { space_sync: this._spaceSyncReport } : {}),
       // Live free space on ~/.iris, plus the last failed state write (#188700). Omitted when the
       // platform cannot measure it; the cloud keeps the startup number then.
       ...((() => { try { const d = require('../lib/disk-report').diskReport(); return d ? { disk: d } : {} } catch { return {} } })()),
@@ -721,6 +825,7 @@ class Daemon {
     // not reveal it (it counts only what the heartbeat itself dispatched). So after each successful
     // heartbeat, when there is room, ask for our own assigned/dispatched tasks. Dedup drops doubles.
     this._lastPendingPollAt = 0
+    this.heartbeat.onAuthRejected = () => this._pickUpNodeKey('heartbeat')
     this.heartbeat.onHeartbeatOk = (result) => {
       // #188699: tasks the platform already ended (timed out, cancelled) that this node is still
       // running. Before this nothing ever told the node, so they ran to the end anyway.
@@ -777,7 +882,57 @@ class Daemon {
 
     this.running = true
     this._writeStatusFile()
+    this._startAutoUpdate()
+    // #195965: encrypted IRIS machines come back locked after a restart (the key only lived in RAM).
+    // Reopen them with keys from the platform; a released lease gets no key and stays locked.
+    if (require('./machine-host-task').encryptedCapability()) {
+      require('./machine-host-task').reconcileEncryptedMachines({ cloud: this.cloud })
+        .catch((e) => console.error(`[machine-host] reconcile failed: ${e.message}`))
+    }
     console.log(`[daemon] Ready — waiting for tasks...${this.paused ? ' (PAUSED)' : ''}`)
+  }
+
+  /**
+   * Background auto-update (#195099): a few minutes after start, then every ~6 h with jitter, move
+   * to the CI-gated stable pin through `iris daemon update` — never while work is running. See
+   * lib/auto-update.js. A failure here must never stop the daemon.
+   */
+  _startAutoUpdate () {
+    try {
+      const au = require('../lib/auto-update')
+      this.autoUpdate = new au.AutoUpdater({
+        runningCommit: () => {
+          try {
+            const c = require('../lib/version-manifest').running().report().daemon_commit
+            return /^[0-9a-f]{40}$/.test(c) ? c : null
+          } catch { return null }
+        },
+        busy: () => au.busyReason({
+          runningTasks: this._slotsInUse(),
+          pendingTasks: this.pendingTaskIds ? this.pendingTaskIds.size : 0,
+          queuedTasks: this.executor && this.executor.gate && typeof this.executor.gate.queuedCount === 'function' ? this.executor.gate.queuedCount() : 0,
+          sessions: this._cachedSessions || []
+        })
+      })
+      this.autoUpdate.start()
+    } catch (e) {
+      console.error(`[auto-update] not started: ${e.message}`)
+    }
+  }
+
+  /** Page the server's history for this machine into ~/.iris/hive/inbox (#195014). */
+  async _syncHiveInbox () {
+    const store = require('../lib/hive-inbox-store')
+    const dir = store.assertOutsideInstall(store.inboxDir(), store.installRoots())
+    const r = await store.syncFromServer(this.cloud, dir)
+    if (r.error) {
+      console.warn(`[hive-inbox] History re-sync skipped: ${r.error}`)
+    } else if (r.added || r.updated || r.pushedArchives) {
+      console.log(`[hive-inbox] Re-synced from history: ${r.added} restored, ${r.updated} updated, ${r.pushedArchives} local clear(s) sent to the server`)
+    }
+    try { store.prune(dir) } catch { /* housekeeping only */ }
+    this._inboxSync = { ...r, at: new Date().toISOString() }
+    return r
   }
 
   // ─── Pause/Resume Kill Switch ─────────────────────────────────
@@ -891,6 +1046,8 @@ class Daemon {
         capacity: this.resourceMonitor ? this.resourceMonitor.getCapacity() : null,
         heartbeat: this.heartbeat ? { state: this.heartbeat.state, fail_count: this.heartbeat.failCount } : null,
         running_tasks: this.executor ? this.executor.runningTasks.size : 0,
+        // #195843: set when the platform rotated this machine's key and the daemon could not re-register.
+        ...(this._nodeKeyRejected ? { node_key: { status: 'rotated', ...this._nodeKeyRejected } } : {}),
         uptime_s: Math.floor(process.uptime()),
         last_updated: new Date().toISOString()
       }
@@ -899,6 +1056,49 @@ class Daemon {
       if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true })
       fs.writeFileSync(STATUS_FILE, JSON.stringify(status, null, 2))
     } catch { /* non-critical */ }
+  }
+
+  /**
+   * The node key was rejected while running (#195843): the platform rotated it. Adopt the new one —
+   * from ~/.iris/config.json if something already wrote it, else by re-registering with the signed-in
+   * account — everywhere it is read (cloud client, phone/inference endpoints, tunnels read it live).
+   * At most once a minute, never two at once. Never throws.
+   */
+  _pickUpNodeKey (why) {
+    if (this._keyPickup) return this._keyPickup
+    if (this._keyPickupAt && Date.now() - this._keyPickupAt < 60 * 1000) return Promise.resolve(null)
+    this._keyPickupAt = Date.now()
+    const previousKey = this.cloud.apiKey
+    this._keyPickup = pickUpNodeKey({
+      currentKey: previousKey,
+      configPath: CONFIG_FILE,
+      heal: () => healNodeKey({
+        apiUrl: this.config.apiUrl,
+        nodeName: this.nodeName,
+        previousKey,
+        configPath: CONFIG_FILE,
+        capabilities: { os: os.platform(), arch: os.arch(), cpus: os.cpus().length }
+      })
+    }).then((r) => {
+      if (!r) {
+        // Don't keep serving the old key: phone passes signed with it are refused until the owner
+        // re-connects (sign in on this machine, or `iris hive connect`); retried on every 401.
+        if (!this._nodeKeyRejected) console.error(`[daemon] MACHINE KEY CHANGED (${why}): the platform rotated this machine's key and it could not re-register (no owner sign-in here). Phone access is off until the owner re-connects: sign in to IRIS on this machine, or run: iris hive connect`)
+        this._nodeKeyRejected = { at: new Date().toISOString(), message: 'machine key changed — owner must re-connect' }
+        this._writeStatusFile()
+        return null
+      }
+      this._nodeKeyRejected = null
+      this.cloud.apiKey = r.apiKey
+      this.config.apiKey = r.apiKey
+      console.log(`[daemon] node key rejected (${why}) — picked up the new one (${r.source === 'config' ? 'from ~/.iris/config.json' : 're-registered with the signed-in account'}), no restart needed`)
+      if (this.heartbeat) this.heartbeat.ping().catch(() => {})
+      if (this.access) this.access.sync().then(() => { if (this.phone) this.phone.dropRemoved() }).catch(() => {})
+      // A rotation re-mints the machine's own key too (#195866): collect it with the new node key.
+      if (this.machineKey) { this.machineKey.lastAt = null; this.machineKey.claim('node key rotated').catch(() => {}) }
+      return r
+    }).catch(() => null).finally(() => { this._keyPickup = null })
+    return this._keyPickup
   }
 
   // ─── A2A HTTP Server ─────────────────────────────────────────────
@@ -913,6 +1113,10 @@ class Daemon {
     } else {
       const express = require('express')
       app = express()
+      // On a shared IRIS machine (IRIS_DAEMON_LOCAL_UIDS set by the image), only the daemon's own OS
+      // user may use this API: the agent's commands run as `iris-agent` and must not be able to run a
+      // script as the owner here (#195839). A no-op everywhere else.
+      app.use(require('./local-peer').guard())
       app.use(express.json({ limit: '50mb' }))
     }
 
@@ -945,6 +1149,7 @@ class Daemon {
         node_id: this.nodeId,
         node_name: this.nodeName,
         running_tasks: this.executor.runningTasks.size,
+        ...(this._nodeKeyRejected ? { node_key: { status: 'rotated', ...this._nodeKeyRejected } } : {}),
         persistent_processes: persistentProcesses,
         ingest_buffer: this.ingestBuffer.length,
         uptime_s: Math.floor(process.uptime()),
@@ -2121,7 +2326,10 @@ LIMIT ${limit}
               if (err) {
                 const msg = (stderr || err.message || '').trim()
                 if (msg.includes('unable to open') || msg.includes('authorization denied')) {
-                  return reject(new Error(`Cannot read chat.db — ${tccFixOneLine()}`))
+                  // macOS refused this daemon: IRIS Desktop reads it under its own grant (2026-12-11).
+                  const tcc = `Cannot read chat.db — ${tccFixOneLine()}`
+                  const { queryViaIris, deniedEverywhere } = require('../lib/iris-store-read')
+                  return queryViaIris('imessage', sql).then(resolve, (e) => reject(deniedEverywhere(tcc, e)))
                 }
                 return reject(new Error(`sqlite3: ${msg.slice(0, 300)}`))
               }
@@ -2217,7 +2425,10 @@ LIMIT ${limit}
               if (err) {
                 const msg = (stderr || err.message || '').trim()
                 if (msg.includes('unable to open') || msg.includes('authorization denied')) {
-                  return reject(new Error(`Cannot read Mail Envelope Index — ${tccFixOneLine()}`))
+                  // macOS refused this daemon: IRIS Desktop reads it under its own grant (2026-12-11).
+                  const tcc = `Cannot read Mail Envelope Index — ${tccFixOneLine()}`
+                  const { queryViaIris, deniedEverywhere } = require('../lib/iris-store-read')
+                  return queryViaIris('mail', sql).then(resolve, (e) => reject(deniedEverywhere(tcc, e)))
                 }
                 return reject(new Error(`sqlite3: ${msg.slice(0, 300)}`))
               }
@@ -2232,10 +2443,10 @@ LIMIT ${limit}
 
         const maxBody = Math.max(200, Math.min(10000, parseInt(req.query.max_body || '4000', 10) || 4000))
         const { bodyFor } = require('../drivers/apple-mail-message')
-        const messages = result.map((row) => {
+        const messages = await Promise.all(result.map(async (row) => {
           // The body comes from the .emlx. The `summaries` preview was used before: it is empty
           // until Mail builds one, so a search with include_body=1 often came back with no text.
-          const read = includeBody ? bodyFor(row.id, row.mailbox, maxBody) : null
+          const read = includeBody ? await bodyFor(row.id, row.mailbox, maxBody) : null
           return {
             id: row.id == null ? null : Number(row.id),
             date: row.ts || '',
@@ -2244,7 +2455,7 @@ LIMIT ${limit}
             body: read ? (read.text ?? (row.body || '').slice(0, maxBody)) : '',
             ...(read && read.error ? { body_error: read.error } : {}),
           }
-        })
+        }))
 
         res.json({ messages, count: messages.length, from, days })
       } catch (err) {
@@ -2719,23 +2930,13 @@ LIMIT ${limit}
     console.log('[daemon] IRIS CLI not found — bootstrapping...')
 
     try {
-      // Download and run installer in silent mode (--only-code = just the binary)
-      const token = this.config.apiKey || ''
-      const userId = this._userId || '0'
-      const installCmd = [
-        'curl -fsSL https://heyiris.io/install-iris.sh',
-        '|',
-        'bash -s --',
-        '--only-code',
-        token ? `--token ${token}` : '',
-        userId !== '0' ? `--user-id ${userId}` : ''
-      ].filter(Boolean).join(' ')
-
-      execSync(installCmd, {
+      // Download and run installer in silent mode (--only-code = just the binary). No credential:
+      // the binary needs none, and the node key used to go here on the command line (#194722).
+      execSync(cliBootstrapCommand(), {
         encoding: 'utf-8',
         timeout: 120000,
         stdio: ['pipe', 'pipe', 'pipe'],
-        env: { ...process.env, NONINTERACTIVE: '1' }
+        env: cliBootstrapEnv(process.env)
       })
 
       if (fs.existsSync(irisCmd)) {
@@ -2744,7 +2945,7 @@ LIMIT ${limit}
         console.warn('[daemon] CLI install completed but binary not found — scripts using `iris` may fail')
       }
     } catch (err) {
-      console.warn(`[daemon] CLI bootstrap failed (non-blocking): ${err.message}`)
+      console.warn(`[daemon] CLI bootstrap failed (non-blocking): ${redact(err.message, [this.config.apiKey, process.env.NODE_API_KEY, process.env.IRIS_API_KEY])}`)
       console.warn('[daemon] Scripts using `iris` CLI will fail. Install manually: curl -fsSL https://heyiris.io/install-iris.sh | bash')
     }
   }
@@ -3105,16 +3306,20 @@ LIMIT ${limit}
    * does not need it — see iris-daemon 49130dd.
    */
   async _refreshSessionCache () {
+    // Why a provider could not be asked, per provider — so a refresh that reaches nothing says why
+    // on the heartbeat instead of only in a log nobody reads (#195015).
+    const failures = []
+    const target = require('./session-status').bridgeTarget()
     try {
-      const a2aPort = parseInt(process.env.A2A_PORT || '3200', 10)
       const http = require('http')
       let token = null
       try { token = require('../lib/bridge-auth').getToken() } catch { token = null }
 
       const getJson = (path) => new Promise((resolve) => {
+        const fail = (why) => { failures.push({ path, why }); resolve(null) }
         const req = http.get({
-          host: 'localhost',
-          port: a2aPort,
+          host: target.host,
+          port: target.port,
           path,
           headers: token ? { 'X-Bridge-Key': token, Accept: 'application/json' } : { Accept: 'application/json' }
         }, (res) => {
@@ -3126,30 +3331,33 @@ LIMIT ${limit}
             // broken.
             if (res.statusCode !== 200) {
               console.log(`[sessions] ${path} -> HTTP ${res.statusCode}`)
-              resolve(null)
+              fail(`HTTP ${res.statusCode}`)
               return
             }
-            try { resolve(JSON.parse(body)) } catch { resolve(null) }
+            try { resolve(JSON.parse(body)) } catch { fail('not JSON') }
           })
         })
-        req.on('error', () => resolve(null))
-        req.setTimeout(5000, () => { req.destroy(); resolve(null) })
+        req.on('error', (e) => fail(e && e.code ? e.code : 'connection error'))
+        req.setTimeout(5000, () => { req.destroy(); fail('timed out after 5 s') })
       })
 
-      // Provider slugs on the wire differ from the names reported upward:
-      // the endpoints are claude-code / opencode / ollama, the fleet field uses
-      // claude_code so it matches the task_type vocabulary.
-      const providers = [
-        { slug: 'claude-code', name: 'claude_code' },
-        { slug: 'opencode', name: 'opencode' },
-        { slug: 'ollama', name: 'ollama' },
-        { slug: 'codex', name: 'codex' }, // #188539 — list-only
-        { slug: 'acp', name: 'acp' } // #191170 — `iris acp run --keep`; message + answer reach the live session
-      ]
+      // Which session sources to ask comes from registry/coding-agents.yaml (#194315), not from a
+      // list kept here: a new agent's collector is a block in that file plus a bridge route. The
+      // slugs on the wire (claude-code) differ from the names reported upward (claude_code, the
+      // task_type vocabulary); the registry carries both. Until #194315 this was a hard-coded
+      // [claude-code, opencode, ollama, codex (#188539, list-only), acp (#191170)] — the registry
+      // test pins that set, so moving to the file changed nothing that is asked.
+      const codingAgents = require('../lib/coding-agents')
+      const providers = codingAgents.collectors()
 
       const sessions = []
       const truncated = []
       const unreachable = []
+      // IRIS / OpenCode servers the opencode route identified (#195015), for the open hint.
+      let engines = []
+      // Running agents, read while the routes are asked: which sessions are live, and the agents no
+      // collector lists (#195015). null = the process list could not be read, never "none running".
+      const procsPromise = require('../lib/agent-processes').scanAgentProcesses()
       for (const { slug, name } of providers) {
         // opencode can say which sessions are WORKING (step 4b); claude-code has no such endpoint.
         const live = slug === 'opencode' ? '&live=1' : ''
@@ -3166,6 +3374,7 @@ LIMIT ${limit}
         }
 
         const rows = data.sessions || []
+        if (Array.isArray(data.engines)) engines = engines.concat(data.engines)
 
         // Truncation must be VISIBLE. The old limit of 10 per provider produced exactly 20
         // sessions on every node — measured identically on two different machines with
@@ -3177,6 +3386,10 @@ LIMIT ${limit}
           sessions.push({
             session_id: s.session_id,
             provider: s.provider || name,
+            // The registry's id for the agent behind this row (claude_code, codex, gemini_cli…), so
+            // every surface groups and labels sessions the same way. An ACP row resolves to the agent
+            // it drives; a name nobody registered stays visible as itself with agent null.
+            ...(() => { const a = codingAgents.agentOf(s.provider || name, s.agent); return { agent: a.id, agent_name: a.name } })(),
             name: s.name || 'Session',
             // A name a human can use. `name` stays raw; this is derived, so nothing is lost.
             // Measured live: 14 sessions across two machines had names that were not
@@ -3197,10 +3410,45 @@ LIMIT ${limit}
             // when status is not needs_you (an old, probably-abandoned prompt) so nothing is hidden.
             waiting: s.waiting || null,
             project_path: s.project_path || null,
+            // First ask / last ask / last reply, short (#194315, lib/session-digest.js). null when the
+            // provider has none, the session is older than 48 h, or IRIS_SESSION_DIGESTS=off.
+            digest: s.digest || null,
             git_branch: s.git_branch || null,
             model: s.model || null,
-            updated_at: s.updated_at || null
+            updated_at: s.updated_at || null,
+            // Read by annotateSessions below, which puts the tool fields on (#195015).
+            tool: s.tool || null,
+            tool_version: s.tool_version || null,
+            created_at: s.created_at || null,
+            server: s.server || null
           })
+        }
+      }
+
+      // One label per tool on every row — IRIS and OpenCode told apart per session — plus running
+      // state, and the running agents no collector listed (#195015, lib/agent-sessions.js).
+      {
+        const agentSessions = require('../lib/agent-sessions')
+        const procs = await procsPromise
+        const annotated = agentSessions.annotateSessions({
+          rows: sessions.splice(0),
+          procs,
+          claudeLive: agentSessions.readClaudeLive(fs),
+          engines: [...engines, ...agentSessions.identifyEngines({ procs })],
+          agentOf: (p, a) => codingAgents.agentOf(p, a)
+        })
+        for (const r of annotated) {
+          // The fleet's agent fields follow the tool, so IRIS rows are no longer labelled opencode.
+          const a = codingAgents.agentOf(r.tool)
+          if (a.id) { r.agent = a.id; r.agent_name = a.name }
+          if (!r.label) r.label = sessionLabel(r)
+          if (!r.status) Object.assign(r, sessionActivity(r))
+          // Kept small: started_at carries created_at; the server URL rides only inside `open`.
+          delete r.server
+          delete r.process_only
+          delete r.created_at
+          if (r.waiting === undefined) r.waiting = null
+          sessions.push(r)
         }
       }
 
@@ -3224,6 +3472,7 @@ LIMIT ${limit}
       // providers we could not reach are named so the gap is visible rather than implied by
       // an absence.
       this._sessionsReportable = unreachable.length < providers.length
+      this._sessionsUnreportedReason = this._sessionsReportable ? null : require('./session-status').unreportedReason(failures, target)
       if (unreachable.length) {
         console.warn(`[sessions] could not reach: ${unreachable.join(', ')} — their sessions are UNKNOWN, not zero`)
       }
@@ -3238,6 +3487,7 @@ LIMIT ${limit}
       // the heartbeat will omit the field entirely, so the server preserves the old list
       // without re-timestamping it as freshly confirmed.
       this._sessionsReportable = false
+      this._sessionsUnreportedReason = `the session refresh failed: ${(err && err.message) || 'unknown error'}`
       console.warn(`[sessions] refresh failed, not reporting this cycle: ${err && err.message}`)
     }
   }
@@ -3271,9 +3521,13 @@ LIMIT ${limit}
 
     console.log(`\n[daemon] Shutting down (${signal})...`)
 
+    if (this.autoUpdate) this.autoUpdate.stop()
     if (this.localModels) this.localModels.stop()
     if (this._inferenceTimer) clearInterval(this._inferenceTimer)
     if (this.inference) this.inference.stop()
+    if (this._phoneTimer) clearInterval(this._phoneTimer)
+    if (this._accessTimer) clearInterval(this._accessTimer)
+    if (this.phone) this.phone.stop()
     if (this.meshLlm) this.meshLlm.stop()
 
     // Stop mesh networking

@@ -65,9 +65,40 @@ test('lists Desktop sessions in the listing\'s shape, tagged as Desktop', () => 
   assert.deepStrictEqual(rows[0], {
     session_id: 'ses_new', name: 'Pricing', project_path: '/Users/me/app', git_branch: 'main', model: 'iris/gpt-6-luna',
     created_at: new Date(1000).toISOString(), updated_at: new Date(9000).toISOString(), message_count: 4,
-    provider: 'opencode', summary: null, parent_id: null, source: 'iris_desktop'
+    provider: 'opencode', tool: 'iris', tool_version: null, summary: null, parent_id: null, source: 'iris_desktop'
   })
   assert.strictEqual(rows[1].name, 'old-slug')
+})
+
+test('IRIS vs OpenCode per row (#195015, #195094): marked build, IRIS home, else the shared store owner', () => {
+  const h = home()
+  fs.writeFileSync(path.join(h, '.iris', 'accounts', 'default', 'opencode', 'opencode.db'), '')
+  // The shared folder is stock OpenCode's — and also where IRIS Desktop wrote before #191305.
+  const shared = path.join(h, '.local', 'share', 'opencode')
+  fs.mkdirSync(shared, { recursive: true })
+  fs.writeFileSync(path.join(shared, 'opencode.db'), '')
+  const byDb = {
+    [path.join(h, '.iris', 'accounts', 'default', 'opencode', 'opencode.db')]: [
+      { id: 'ses_desk', title: 'Desk', time_updated: 9000, version: '1.18.23-iris.3.2037' },
+      { id: 'ses_desk_nov', title: 'Desk, no version', time_updated: 8000 },
+      // What Desktop really writes: its own release number, no IRIS mark.
+      { id: 'ses_desk_plain', title: 'Desk, plain release', time_updated: 7500, version: '1.18.242' }
+    ],
+    [path.join(shared, 'opencode.db')]: [
+      { id: 'ses_stock', title: 'Stock', time_updated: 7000, version: '1.3.4' },
+      { id: 'ses_old_iris', title: 'Old Desktop', time_updated: 6000, version: '1.14.0-iris.2.100' },
+      { id: 'ses_stock_nov', title: 'Stock, no version', time_updated: 5000 }
+    ]
+  }
+  const reader = (db) => ({ all: () => byDb[db] || [], close () {} })
+  const tools = (shared) => Object.fromEntries(listDesktopSessions({ home: h, reader, shared }).map((r) => [r.session_id, [r.tool, r.tool_version]]))
+  const ours = { ses_desk: ['iris', '1.18.23-iris.3.2037'], ses_desk_nov: ['iris', null], ses_desk_plain: ['iris', '1.18.242'], ses_old_iris: ['iris', '1.14.0-iris.2.100'] }
+  // Only stock OpenCode installed: the shared store's unmarked rows are OpenCode's.
+  assert.deepStrictEqual(tools('opencode'), { ...ours, ses_stock: ['opencode', '1.3.4'], ses_stock_nov: ['opencode', null] })
+  // Only IRIS installed (the iris CLI writes the shared store too): IRIS's.
+  assert.deepStrictEqual(tools('iris'), { ...ours, ses_stock: ['iris', '1.3.4'], ses_stock_nov: ['iris', null] })
+  // Both installed: the shared store does not say, and the row says so rather than guessing.
+  assert.deepStrictEqual(tools(null), { ...ours, ses_stock: [null, '1.3.4'], ses_stock_nov: [null, null] })
 })
 
 test('never throws: no Desktop, no SQLite support, or a broken database all report nothing', () => {
