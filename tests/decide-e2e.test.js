@@ -1,28 +1,22 @@
 'use strict'
 
-// IRIS Decide END-TO-END against the real local model (#186261). Skips — loudly — when Ollama or the
-// model is not available, so CI without a model stays green without pretending it ran.
+// IRIS Decide END-TO-END against the real local model (#186261). OPT-IN only (IRIS_TEST_REAL_MODEL=1,
+// npm run eval:real-model; #196158) — a reachable Ollama is not consent to load a 7.6 GB model on a
+// shared host. Skips loudly otherwise, so a green run never pretends it ran.
 // Proves on real inference: correct answers on labelled cases, identical answers across 5 runs,
 // all three question types composed in one request, and latency.
 
 const { test } = require('node:test')
 const assert = require('node:assert')
 const { decide } = require('../decide')
-const { create } = require('../decide/engines/ollama')
+const { realModel } = require('./fixtures/real-model')
 
-const MODEL = process.env.IRIS_DECIDE_MODEL || 'qwen3:4b'
 const BEAT = 'Beat: the US defense industry — procurement, contracts and military technology.'
 
-async function modelAvailable () {
-  try {
-    const r = await fetch((process.env.OLLAMA_HOST || 'http://127.0.0.1:11434') + '/api/tags', { signal: AbortSignal.timeout(2000) })
-    return (await r.json()).models.some(m => m.name === MODEL)
-  } catch { return false }
-}
-
 test('e2e: labelled headlines, deterministic across 5 runs, composable in one request', async (t) => {
-  if (!(await modelAvailable())) { t.skip(`Ollama with ${MODEL} not available — e2e NOT run`); return }
-  const engine = create({ model: MODEL })
+  const m = await realModel()
+  if (!m.run) { t.skip(`e2e: ${m.reason}`); return }
+  const { engine } = m
   const cases = [
     ['Pentagon awards $2.1B contract for next-generation drone interceptors', true],
     ['Skild AI raises $1.4B to build robot brains for defense manufacturing', true],

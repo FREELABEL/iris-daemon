@@ -1,11 +1,13 @@
 'use strict'
 
 // #186253 — reply intent. Unit layer (fake engine, runs anywhere) + a labelled set on the real
-// local model (skips loudly without it). Zero false opt-outs is the bar.
+// local model — OPT-IN only (IRIS_TEST_REAL_MODEL=1, npm run eval:real-model; #196158), skipped
+// loudly otherwise. Zero false opt-outs is the bar.
 
 const { test } = require('node:test')
 const assert = require('node:assert')
 const { classifyReply, isOptOut, EXPLICIT_OPTOUT_RE } = require('../decide/reply-intent')
+const { realModel } = require('./fixtures/real-model')
 
 const OLD_REGEX = /\b(no thanks|not interested|stop|unsubscribe|don't message|dont message|leave me alone|nah i'm good|nah im good|pass|no thank you|remove me)\b/i
 
@@ -34,13 +36,6 @@ test('a low-confidence model opt-out is HELD — neither opted out nor contacted
   assert.strictEqual(isOptOut(c), false)
 })
 
-async function modelAvailable () {
-  try {
-    const r = await fetch((process.env.OLLAMA_HOST || 'http://127.0.0.1:11434') + '/api/tags', { signal: AbortSignal.timeout(2000) })
-    return (await r.json()).models.some(m => m.name === (process.env.IRIS_DECIDE_MODEL || 'qwen3:4b'))
-  } catch { return false }
-}
-
 // Written to look like real DM replies to an outreach message, including the regex's traps.
 const LAST = 'Hey! Loved your recent post — we help artists get their music placed on curated playlists. Want me to send details?'
 const LABELLED = [
@@ -59,10 +54,11 @@ const LABELLED = [
 ]
 
 test('labelled replies on the real local model — ZERO false opt-outs, accepted intents otherwise', async (t) => {
-  if (!(await modelAvailable())) { t.skip('local model not available — labelled set NOT run'); return }
+  const m = await realModel()
+  if (!m.run) { t.skip(`labelled set: ${m.reason}`); return }
   const rows = []
   for (const [reply, accept] of LABELLED) {
-    const c = await classifyReply({ reply, lastSent: LAST })
+    const c = await classifyReply({ reply, lastSent: LAST }, { engine: m.engine })
     rows.push({ reply, intent: c.intent, conf: +c.confidence.toFixed(2), hold: c.hold, method: c.method })
     if (isOptOut(c)) assert.ok(accept.includes('opt_out'), `FALSE OPT-OUT: "${reply}" → ${c.intent} ${c.confidence}`)
     if (!c.hold) assert.ok(accept.includes(c.intent), `"${reply}" → ${c.intent} (${c.confidence}); accepted: ${accept}`)
