@@ -79,7 +79,9 @@ COPY machine/kits/ /opt/iris-machine/kits/
 RUN if [ "$DESKTOP" = "1" ]; then \
       apt-get update && apt-get install -y --no-install-recommends \
         xvfb x11-utils x11vnc fluxbox chromium xdotool scrot websockify novnc fonts-dejavu-core \
-      && rm -rf /var/lib/apt/lists/* && touch /opt/iris-machine/DESKTOP; \
+      && rm -rf /var/lib/apt/lists/* \
+      && install -m 0644 -o root -g root /opt/iris-machine/chromium-flags /etc/chromium.d/iris-machine \
+      && touch /opt/iris-machine/DESKTOP; \
     fi
 # sudoers: iris may run commands as iris-agent, nothing else. sudo is then the only set-uid program
 # left, so nothing else can be used to gain privileges. The agent runs git in repos iris owns; without

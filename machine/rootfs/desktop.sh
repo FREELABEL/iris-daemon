@@ -26,6 +26,16 @@ keep() { # keep <name> <command...>: run it, and start it again if it exits
 
 keep xvfb Xvfb :99 -screen 0 "$GEOM" -nolisten tcp -nolisten unix -listen local
 for i in $(seq 1 50); do xdpyinfo -display :99 >/dev/null 2>&1 && break; sleep 0.1; done
+# Debian's fluxbox style sets an image wallpaper through fbsetbg, which finds no setter here and opens
+# an error window over the screen. An overlay is not enough: on a new X server the style is applied
+# before it. So fluxbox gets a copy of the style with the wallpaper lines swapped for a flat colour.
+FB="$H/.fluxbox"
+mkdir -p "$FB"
+{ grep -v '^background' /usr/share/fluxbox/styles/Squared_for_Debian/theme.cfg
+  printf 'background: flat\nbackground.color: #111318\n'; } >"$FB/iris-style"
+grep -q '^session.styleFile:' "$FB/init" 2>/dev/null \
+  && sed -i "s|^session.styleFile:.*|session.styleFile: $FB/iris-style|" "$FB/init" \
+  || printf 'session.styleFile: %s\n' "$FB/iris-style" >>"$FB/init"
 keep fluxbox fluxbox
 keep x11vnc x11vnc -display :99 -localhost -rfbport 5900 -forever -shared -nopw -quiet
 keep websockify websockify --web /usr/share/novnc 127.0.0.1:6080 127.0.0.1:5900

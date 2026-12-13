@@ -1,0 +1,10 @@
+# Installed as /etc/chromium.d/iris-machine on the desktop image only (#196094). Debian's chromium
+# wrapper sources every file in /etc/chromium.d, so these apply to every launch, whoever starts it.
+#
+# --no-sandbox: Chromium's own sandbox needs unprivileged user namespaces or its set-uid helper. Here
+# neither exists: every process runs with no-new-privileges (the agent through setpriv), Railway does
+# not grant user namespaces, and sudo is the only set-uid program left on purpose (#195839). Without
+# this flag Chromium exits at once with "No usable sandbox!". The boundary is the container and the
+# iris-agent user, which can already run any command, not the browser's renderer sandbox.
+# --no-first-run: no welcome tab to click through before the agent's page.
+export CHROMIUM_FLAGS="$CHROMIUM_FLAGS --no-sandbox --no-first-run"
