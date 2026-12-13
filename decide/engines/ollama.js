@@ -14,7 +14,10 @@ const TEMPLATES = {
   chatml: (user) => `<|im_start|>user\n${user}<|im_end|>\n<|im_start|>assistant\nAnswer: `
 }
 
-function create ({ host = process.env.OLLAMA_HOST || 'http://127.0.0.1:11434', model = process.env.IRIS_DECIDE_MODEL || 'qwen3:4b', fetchImpl = fetch } = {}) {
+// keepAlive: how long Ollama keeps the model in memory after this request (e.g. '30s', 0 = unload
+// now). Unset = Ollama's own default (5 min) — what production wants. Tests pass a short one so a
+// 7.6 GB model does not sit on a shared 4-core host after the run (#196158).
+function create ({ host = process.env.OLLAMA_HOST || 'http://127.0.0.1:11434', model = process.env.IRIS_DECIDE_MODEL || 'qwen3:4b', keepAlive, fetchImpl = fetch } = {}) {
   const template = /qwen/i.test(model) ? TEMPLATES.qwen : TEMPLATES.chatml
   return {
     name: 'ollama',
@@ -23,7 +26,7 @@ function create ({ host = process.env.OLLAMA_HOST || 'http://127.0.0.1:11434', m
       const res = await fetchImpl(`${host.replace(/\/$/, '')}/api/generate`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model, prompt: template(user), raw: true, stream: false, logprobs: true, top_logprobs: 20, options: { num_predict: 1, temperature: 0 } }),
+        body: JSON.stringify({ model, prompt: template(user), raw: true, stream: false, logprobs: true, top_logprobs: 20, options: { num_predict: 1, temperature: 0 }, ...(keepAlive === undefined ? {} : { keep_alive: keepAlive }) }),
         signal: AbortSignal.timeout(120000)
       })
       if (!res.ok) throw new Error(`ollama ${res.status}: ${(await res.text()).slice(0, 200)}`)
