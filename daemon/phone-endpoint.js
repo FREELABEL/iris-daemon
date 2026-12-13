@@ -34,6 +34,14 @@
  * "Allow access to this computer" OFF (~/.iris/remote-access.json, #192964 W2) refuses everything
  * with 403, valid token or not. Off unless ~/.iris/phone.json says {"enabled": true}. The tunnel is
  * recorded in phone.json the same way inference.json records it, and tunnel-keepalive.js restarts it.
+ *
+ * THE SCREEN (#196094). On a machine with a screen (the desktop image), /__iris/screen/… goes to the
+ * screen's viewer (noVNC + websockify on 127.0.0.1:6080) instead of the engine, behind the SAME gate:
+ * the same pass, the switch, "Allow access to this computer", membership. One more rule: the OWNER
+ * only. The screen shows and controls everything on the machine, which is more than a shared member's
+ * chat reaches, so an hp2 pass whose role is not "owner" is refused (403). The engine's credentials
+ * and the viewer header are never sent there. /__iris/screen/ itself sends the browser to the viewer
+ * page, connected and scaled to the phone: open <url>/__iris/screen/?iris_token=<pass>.
  */
 
 const http = require('http')
@@ -61,6 +69,11 @@ const NOT_A_MEMBER = { error: 'no longer a member' }
 const KEY_CHANGED = { error: 'machine_key_changed', message: 'machine key changed — owner must re-connect' }
 // Until node-access.js has an answer from the platform: everyone with a valid pass, as before.
 const OPEN_ACCESS = { allows: () => true, memberMaxTtlS: () => null }
+const SCREEN_PREFIX = '/__iris/screen'
+const SCREEN_OWNER_ONLY = { error: 'screen_owner_only', message: "Only this machine's owner can see its screen." }
+const SCREEN_NONE = { error: 'no_screen', message: 'This machine has no screen (it is not a desktop machine).' }
+// The viewer page, connected, scaled to the window, reconnecting, its WebSocket under our prefix.
+const SCREEN_VIEWER = 'vnc.html?autoconnect=1&resize=scale&reconnect=1&path=__iris%2Fscreen%2Fwebsockify'
 const OFF = { error: 'remote_access_off', message: 'Remote access to this computer is off (IRIS Desktop → Settings → Hive → "Allow access to this computer").' }
 
 const settingsFile = (home = os.homedir()) => path.join(home, '.iris', 'phone.json')
@@ -294,7 +307,29 @@ function forwardHeaders (headers, engine, port, viewer = null) {
  * allowed() ("Allow access to this computer"), engine() (Desktop's {base, authorization} or null),
  * access (node-access.js: who the platform says may still use this machine, #195843).
  */
-function createHandlers ({ getKey, getNodeId, settings, allowed, engine, access = OPEN_ACCESS, keyRevoked = () => false, now = () => Date.now(), log = () => {} }) {
+/** The path under /__iris/screen, or null when the request is not for the screen. */
+function screenPath (url) {
+  const u = String(url || '/')
+  const q = u.indexOf('?')
+  const p = q === -1 ? u : u.slice(0, q)
+  if (p !== SCREEN_PREFIX && !p.startsWith(SCREEN_PREFIX + '/')) return null
+  return (p.slice(SCREEN_PREFIX.length) || '/') + (q === -1 ? '' : u.slice(q))
+}
+
+/** Headers for the screen's viewer: the caller's, minus credentials, hop-by-hop, viewer headers and our cookie. */
+function screenHeaders (headers, port) {
+  const out = {}
+  for (const [k, v] of Object.entries(headers)) {
+    const lk = k.toLowerCase()
+    if (HOP.has(lk) || lk.startsWith(VIEWER_HEADER)) continue
+    if (lk === 'cookie') { const rest = withoutPassCookie(v); if (rest) out[k] = rest; continue }
+    out[k] = v
+  }
+  out.host = `127.0.0.1:${port}`
+  return out
+}
+
+function createHandlers ({ getKey, getNodeId, settings, allowed, engine, screen = () => null, access = OPEN_ACCESS, keyRevoked = () => false, now = () => Date.now(), log = () => {} }) {
   // Connections opened with an hp2 pass, by viewer id, so a removed member's open event streams and
   // terminals can be closed (dropRemoved) — not just their next request refused.
   const open = new Map()
@@ -330,10 +365,20 @@ function createHandlers ({ getKey, getNodeId, settings, allowed, engine, access 
     if (!v.ok) { log(`refused: ${v.why}`); return { status: 401, body: { error: 'unauthorized', message: v.why } } }
     // A valid signature is not enough once the owner has removed this person (#195843).
     if (v.who && !access.allows(v.who)) { log(`refused: viewer ${v.who.id} is no longer a member`); return { status: 403, body: NOT_A_MEMBER } }
+    const sp = screenPath(url)
+    if (sp !== null) {
+      // The screen: the owner only (hp1 names no one, and is the owner's).
+      if (v.who && v.who.role !== 'owner') { log(`refused: viewer ${v.who.id} (${v.who.role}) asked for the screen`); return { status: 403, body: SCREEN_OWNER_ONLY } }
+      const sc = screen()
+      if (!sc) return { status: 404, body: SCREEN_NONE }
+      return { screen: sc, port: sc.port, url: sp, clean: url, viewer: null, who: v.who, exp: v.exp, fromQuery, token }
+    }
     const e = engine()
     if (!e) return { status: 503, body: { error: 'desktop_not_running' } }
-    return { engine: e, port: Number(e.base.split(':').pop()), url, viewer: v.viewer, who: v.who, exp: v.exp, fromQuery, token }
+    return { engine: e, port: Number(e.base.split(':').pop()), url, clean: url, viewer: v.viewer, who: v.who, exp: v.exp, fromQuery, token }
   }
+
+  const headersFor = (req, g) => (g.screen ? screenHeaders(req.headers, g.port) : forwardHeaders(req.headers, g.engine, g.port, g.viewer))
 
   function request (req, res) {
     const origin = req.headers.origin
@@ -363,7 +408,7 @@ function createHandlers ({ getKey, getNodeId, settings, allowed, engine, access 
     // A page served from this address that moves itself is a same-site navigation, so the cookie goes.
     if (g.fromQuery && req.method === 'GET' && isNavigation(req.headers)) {
       const maxAge = Math.max(0, Math.floor(g.exp - now() / 1000))
-      const clean = sameOriginPath(g.url)
+      const clean = sameOriginPath(g.clean)
       res.writeHead(200, {
         'content-type': 'text/html; charset=utf-8',
         'set-cookie': `${PASS_COOKIE}=${g.token}; Path=/; Max-Age=${maxAge}; Secure; HttpOnly; SameSite=Strict`,
@@ -374,7 +419,13 @@ function createHandlers ({ getKey, getNodeId, settings, allowed, engine, access 
       return res.end(handoverPage(clean))
     }
 
-    const up = http.request({ host: '127.0.0.1', port: g.port, method: req.method, path: g.url, headers: forwardHeaders(req.headers, g.engine, g.port, g.viewer) })
+    // The screen's root sends the browser to the viewer page (a relative path, so it stays on this machine).
+    if (g.screen && req.method === 'GET' && g.url.split('?')[0] === '/') {
+      res.writeHead(302, { location: `${SCREEN_PREFIX}/${SCREEN_VIEWER}`, 'cache-control': 'no-store' })
+      return res.end()
+    }
+
+    const up = http.request({ host: '127.0.0.1', port: g.port, method: req.method, path: g.url, headers: headersFor(req, g) })
     up.on('response', (ur) => {
       const headers = {}
       for (const [k, v] of Object.entries(ur.headers)) if (!HOP.has(k)) headers[k] = v
@@ -385,7 +436,7 @@ function createHandlers ({ getKey, getNodeId, settings, allowed, engine, access 
     })
     up.on('error', (err) => {
       if (res.headersSent) return res.destroy()
-      if (err.code === 'ECONNREFUSED') return send(res, 503, { error: 'desktop_not_running' }, origin)
+      if (err.code === 'ECONNREFUSED') return send(res, 503, { error: g.screen ? 'screen_not_running' : 'desktop_not_running' }, origin)
       send(res, 502, { error: 'engine_unreachable', message: err.message }, origin)
     })
     res.on('close', () => { if (!res.writableFinished) up.destroy() })
@@ -398,7 +449,7 @@ function createHandlers ({ getKey, getNodeId, settings, allowed, engine, access 
     const g = gate(req)
     if (g.status) return refuseSocket(socket, g.status, g.body)
     if (g.who) track(g.who.id, socket)
-    const headers = forwardHeaders(req.headers, g.engine, g.port, g.viewer)
+    const headers = headersFor(req, g)
     headers.connection = 'Upgrade'
     headers.upgrade = req.headers.upgrade
     let head1 = `${req.method} ${g.url} HTTP/1.1\r\n`
@@ -410,7 +461,7 @@ function createHandlers ({ getKey, getNodeId, settings, allowed, engine, access 
       socket.pipe(up)
     })
     up.on('error', (err) => {
-      if (!up.bytesRead && !socket.destroyed) refuseSocket(socket, 503, { error: err.code === 'ECONNREFUSED' ? 'desktop_not_running' : 'engine_unreachable' })
+      if (!up.bytesRead && !socket.destroyed) refuseSocket(socket, 503, { error: err.code !== 'ECONNREFUSED' ? 'engine_unreachable' : g.screen ? 'screen_not_running' : 'desktop_not_running' })
       else socket.destroy()
     })
     socket.on('close', () => up.destroy())
@@ -423,10 +474,20 @@ function createHandlers ({ getKey, getNodeId, settings, allowed, engine, access 
 /** Desktop's engine as published now, or null. Read on every call: the password changes per launch. */
 const liveDesktopEngine = (home) => desktopEngines(home || os.homedir())[0] || null
 
+/**
+ * The machine's screen viewer, or null. The desktop image writes /opt/iris-machine/DESKTOP and runs
+ * websockify on 127.0.0.1:6080 (machine/rootfs/desktop.sh). IRIS_SCREEN_PORT overrides the port.
+ */
+function machineScreen (marker = '/opt/iris-machine/DESKTOP') {
+  const env = Number(process.env.IRIS_SCREEN_PORT)
+  if (Number.isInteger(env) && env > 1024 && env < 65536) return { port: env }
+  return fs.existsSync(marker) ? { port: 6080 } : null
+}
+
 /** The server, started and stopped as the owner's switch changes. `tick()` never throws. */
 class PhoneEndpoint {
-  constructor ({ getKey, getNodeId, access, keyRevoked, home = os.homedir(), now = () => Date.now(), log = (m) => console.log(`[phone] ${m}`) }) {
-    Object.assign(this, { home, now, log })
+  constructor ({ getKey, getNodeId, access, keyRevoked, screen = () => machineScreen(), home = os.homedir(), now = () => Date.now(), log = (m) => console.log(`[phone] ${m}`) }) {
+    Object.assign(this, { home, now, log, screen })
     // The engine's version, for the heartbeat (#195776): which base it was read from, and when.
     this.engineVersion = null
     this.versionFor = null
@@ -440,6 +501,7 @@ class PhoneEndpoint {
       settings: () => readSettings(home),
       allowed: () => remoteAccessAllowed(remoteAccessFile(home)),
       engine: () => liveDesktopEngine(home),
+      screen,
       access: access || OPEN_ACCESS,
       keyRevoked: keyRevoked || (() => false),
       now,
@@ -555,9 +617,11 @@ class PhoneEndpoint {
       // This daemon verifies hp2 passes (#194804). The platform mints hp2 only for a machine that
       // says so, so a phone reaching an older daemon still gets an hp1 it can use.
       hp2: true,
+      // This machine has a screen its owner can open at <url>/__iris/screen/ (#196094).
+      screen: !!this.screen(),
       updated_at: new Date(this.now()).toISOString()
     }
   }
 }
 
-module.exports = { PhoneEndpoint, liveUrls, createHandlers, verifyToken, signToken, signToken2, decodeViewer, forwardHeaders, extractToken, readSettings, settingsFile, MAX_TTL_S, APP_ORIGINS, HEALTH, NOT_A_MEMBER, KEY_CHANGED }
+module.exports = { PhoneEndpoint, liveUrls, createHandlers, screenPath, machineScreen, SCREEN_PREFIX, SCREEN_OWNER_ONLY, verifyToken, signToken, signToken2, decodeViewer, forwardHeaders, extractToken, readSettings, settingsFile, MAX_TTL_S, APP_ORIGINS, HEALTH, NOT_A_MEMBER, KEY_CHANGED }

@@ -191,7 +191,7 @@ async function setup (t, opts = {}) {
   const free = await listen(probe)
   await new Promise((r) => probe.close(r))
   const home = makeHome({ ...opts, phone: { enabled: true, url: 'https://box-phone.t.heyiris.io', port: free }, enginePort })
-  const ep = new PhoneEndpoint({ getKey: opts.getKey || (() => KEY), getNodeId: () => NODE, access: opts.access, home, log: () => {} })
+  const ep = new PhoneEndpoint({ getKey: opts.getKey || (() => KEY), getNodeId: () => NODE, access: opts.access, screen: opts.screen || (() => null), home, log: () => {} })
   ep.tick()
   await new Promise((r) => ep.server.once('listening', r))
   const port = ep.server.address().port
@@ -428,11 +428,11 @@ test('switch and heartbeat report: off by default, explicit when off, engine run
   const off = new PhoneEndpoint({ getKey: () => KEY, getNodeId: () => NODE, home: none, now: () => NOW, log: () => {} })
   off.tick()
   assert.strictEqual(off.server, null, 'nothing listens while off')
-  assert.deepStrictEqual(off.report(), { enabled: false, url: null, urls: [], engine: 'stopped', hp2: true, updated_at: new Date(NOW).toISOString() })
+  assert.deepStrictEqual(off.report(), { enabled: false, url: null, urls: [], engine: 'stopped', hp2: true, screen: false, updated_at: new Date(NOW).toISOString() })
 
   const { ep, home } = await setup(t)
   const r = ep.report()
-  assert.deepStrictEqual({ ...r, updated_at: undefined }, { enabled: true, url: 'https://box-phone.t.heyiris.io', urls: [], engine: 'running', hp2: true, updated_at: undefined })
+  assert.deepStrictEqual({ ...r, updated_at: undefined }, { enabled: true, url: 'https://box-phone.t.heyiris.io', urls: [], engine: 'running', hp2: true, screen: false, updated_at: undefined })
   assert.ok(!Number.isNaN(Date.parse(r.updated_at)))
   fs.writeFileSync(path.join(home, '.iris', 'remote-access.json'), JSON.stringify({ allow: false }))
   assert.strictEqual(ep.report().enabled, false, 'remote access off: the platform must not hand out tokens for it')
@@ -762,4 +762,119 @@ test('the hand-over page never leaves this machine and escapes what it echoes', 
   assert.ok(evil.body.includes('location.replace("/")'))
   const xss = await get(port, `/a?q=%22%3E%3Cscript%3Ealert(1)%3C%2Fscript%3E&iris_token=${encodeURIComponent(token)}`, nav)
   assert.ok(!/<script>alert/i.test(xss.body), 'no markup from the address reaches the page')
+})
+
+// #196094 — the machine's screen, through the same gate, to its owner only.
+function standInViewer () {
+  const seen = []
+  const sockets = new Set()
+  const server = http.createServer((req, res) => {
+    seen.push({ url: req.url, headers: req.headers })
+    res.writeHead(200, { 'content-type': 'text/html' })
+    res.end(`viewer:${req.url}`)
+  })
+  server.on('upgrade', (req, socket) => {
+    seen.push({ url: req.url, headers: req.headers, upgrade: true })
+    sockets.add(socket)
+    socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n')
+    socket.on('data', (d) => socket.write('vnc:' + d))
+  })
+  server.closeEverything = () => { for (const s of sockets) s.destroy(); server.closeAllConnections(); server.close() }
+  return { server, seen }
+}
+
+async function setupScreen (t, opts = {}) {
+  const v = standInViewer()
+  const viewerPort = await listen(v.server)
+  t.after(() => v.server.closeEverything())
+  const s = await setup(t, { ...opts, screen: () => (opts.noScreen ? null : { port: viewerPort }) })
+  return { ...s, viewer: v, viewerPort }
+}
+
+const ownerPass = () => signToken2({ key: KEY, nodeId: NODE, viewer: { id: 7, name: 'Owner', role: 'owner' } })
+const memberPass = () => signToken2({ key: KEY, nodeId: NODE, viewer: { id: 9, name: 'Teammate', role: 'editor' } })
+
+test('screen: the owner reaches the viewer; no engine credentials, no pass, no viewer header go there', { timeout: 10000 }, async (t) => {
+  const { port, viewer, viewerPort, eng, token } = await setupScreen(t)
+  for (const pass of [token, ownerPass()]) {
+    const r = await get(port, '/__iris/screen/app/ui.js?x=1', { authorization: basic('iris', pass), 'x-iris-viewer': 'forged', cookie: `__Host-iris_pass=${pass}; theme=dark` })
+    assert.strictEqual(r.status, 200)
+    assert.strictEqual(r.body, 'viewer:/app/ui.js?x=1')
+    const h = viewer.seen.at(-1).headers
+    assert.strictEqual(h.host, `127.0.0.1:${viewerPort}`)
+    assert.strictEqual(h.authorization, undefined, 'neither the pass nor the engine password reaches the viewer')
+    assert.strictEqual(h['x-iris-viewer'], undefined)
+    assert.strictEqual(h.cookie, 'theme=dark', 'our pass cookie is removed, the rest kept')
+    assert.ok(!JSON.stringify(h).includes(pass))
+  }
+  assert.strictEqual(eng.seen.length, 0, 'nothing went to the engine')
+})
+
+test('screen: the root sends the browser to the connected viewer page, on this machine', { timeout: 10000 }, async (t) => {
+  const { port, token } = await setupScreen(t)
+  for (const p of ['/__iris/screen', '/__iris/screen/']) {
+    const r = await get(port, p, { authorization: basic('iris', token) })
+    assert.strictEqual(r.status, 302)
+    assert.strictEqual(r.headers.location, '/__iris/screen/vnc.html?autoconnect=1&resize=scale&reconnect=1&path=__iris%2Fscreen%2Fwebsockify')
+  }
+})
+
+test('screen: a pass in the link becomes the cookie, and the browser comes back to the screen, not to /', { timeout: 10000 }, async (t) => {
+  const { port, token } = await setupScreen(t)
+  const r = await get(port, `/__iris/screen/?iris_token=${encodeURIComponent(token)}`, { 'sec-fetch-mode': 'navigate' })
+  assert.strictEqual(r.status, 200)
+  assert.match(String(r.headers['set-cookie']), /^__Host-iris_pass=/)
+  assert.match(r.body, /location\.replace\("\/__iris\/screen\/"\)/)
+})
+
+test('screen: refused to a shared member, without a pass, with remote access off, and where there is no screen', { timeout: 10000 }, async (t) => {
+  const { port, viewer } = await setupScreen(t)
+  let r = await get(port, '/__iris/screen/vnc.html', { authorization: basic('iris', memberPass()) })
+  assert.strictEqual(r.status, 403)
+  assert.strictEqual(JSON.parse(r.body).error, 'screen_owner_only')
+  const ws = await upgrade(port, `/__iris/screen/websockify?iris_token=${encodeURIComponent(memberPass())}`)
+  assert.strictEqual(ws.status, 403, 'the WebSocket (the actual screen) is refused the same way')
+  r = await get(port, '/__iris/screen/vnc.html')
+  assert.strictEqual(r.status, 401)
+  r = await get(port, '/__iris/screen/vnc.html', { authorization: basic('iris', signToken({ key: 'another-key', nodeId: NODE })) })
+  assert.strictEqual(r.status, 401)
+  assert.strictEqual(viewer.seen.length, 0, 'nothing refused reached the viewer')
+
+  const off = await setupScreen(t, { remote: false })
+  r = await get(off.port, '/__iris/screen/vnc.html', { authorization: basic('iris', off.token) })
+  assert.strictEqual(r.status, 403)
+  const none = await setupScreen(t, { noScreen: true })
+  r = await get(none.port, '/__iris/screen/vnc.html', { authorization: basic('iris', none.token) })
+  assert.strictEqual(r.status, 404)
+  assert.strictEqual(JSON.parse(r.body).error, 'no_screen')
+})
+
+test('screen: a member keeps the engine; only the screen is owner-only', { timeout: 10000 }, async (t) => {
+  const { port } = await setupScreen(t)
+  const r = await get(port, '/session', { authorization: basic('iris', memberPass()) })
+  assert.strictEqual(r.status, 200)
+  for (const p of ['/__iris/screenshot', '/__iris/screens/x', '/x/__iris/screen/']) {
+    const e = await get(port, p, { authorization: basic('iris', memberPass()) })
+    assert.notStrictEqual(e.status, 403, `${p} is not the screen`)
+  }
+})
+
+test('screen: the VNC WebSocket is proxied both ways under the prefix', { timeout: 10000 }, async (t) => {
+  const { port, viewer, token } = await setupScreen(t)
+  const r = await upgrade(port, `/__iris/screen/websockify?iris_token=${encodeURIComponent(token)}`)
+  assert.strictEqual(r.status, 101)
+  const seen = viewer.seen.at(-1)
+  assert.strictEqual(seen.upgrade, true)
+  assert.strictEqual(seen.url, '/websockify')
+  assert.strictEqual(seen.headers.authorization, undefined)
+  const back = await new Promise((resolve) => { r.socket.once('data', (d) => resolve(String(d))); r.socket.write('RFB 003.008\n') })
+  assert.strictEqual(back, 'vnc:RFB 003.008\n')
+  r.socket.destroy()
+})
+
+test('screen: the heartbeat says whether this machine has one', { timeout: 10000 }, async (t) => {
+  const yes = await setupScreen(t)
+  assert.strictEqual(yes.ep.report().screen, true)
+  const no = await setupScreen(t, { noScreen: true })
+  assert.strictEqual(no.ep.report().screen, false)
 })
