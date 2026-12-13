@@ -8,6 +8,10 @@ name: IRIS machine image
 #   manual dispatch      -> same as a branch push, optionally both architectures
 #   pull request         -> tests + an amd64 build, nothing pushed
 #
+# Each is built twice: the plain image, and the desktop image (DESKTOP=1, #196094: a screen, a
+# window manager and a browser for the agent) with the same tags plus a `-desktop` suffix, e.g.
+# :sha-abc1234-desktop, :X.Y.Z-desktop. The desktop image is never :latest.
+#
 # The platform boots `COMPUTE_NODE_IMAGE`; point it at a version tag, not :latest, in production.
 
 on:
@@ -43,7 +47,18 @@ env:
 
 jobs:
   build:
+    name: build (${{ matrix.variant }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: plain
+            desktop: '0'
+            suffix: ''
+          - variant: desktop
+            desktop: '1'
+            suffix: '-desktop'
     permissions:
       contents: read
       packages: write
@@ -72,10 +87,12 @@ jobs:
         with:
           images: ${{ env.IMAGE }}
           # :latest ONLY from a machine-v* tag, never from a branch.
-          flavor: latest=false
+          flavor: |
+            latest=false
+            suffix=${{ matrix.suffix }},onlatest=false
           tags: |
             type=match,pattern=machine-v(.*),group=1
-            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/machine-v') }}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/machine-v') && matrix.variant == 'plain' }}
             type=ref,event=branch,prefix=branch-
             type=sha,prefix=sha-,enable=${{ github.event_name != 'pull_request' }}
             type=ref,event=pr,prefix=pr-
@@ -104,12 +121,13 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             MACHINE_REVISION=${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+            DESKTOP=${{ matrix.desktop }}
+          cache-from: type=gha,scope=machine-${{ matrix.variant }}
+          cache-to: type=gha,mode=max,scope=machine-${{ matrix.variant }}
 
       - name: Smoke — the binaries run and an unconfigured boot waits instead of crashing
         run: |
-          ref="${{ env.IMAGE }}:sha-${GITHUB_SHA::7}"
+          ref="${{ env.IMAGE }}:sha-${GITHUB_SHA::7}${{ matrix.suffix }}"
           [ "${{ steps.plan.outputs.push }}" = "true" ] || ref="$(echo '${{ steps.meta.outputs.tags }}' | head -1)"
           docker run --rm --entrypoint /usr/local/bin/iris "$ref" --version
           docker run --rm --entrypoint /usr/local/bin/iris-cli "$ref" --version
@@ -120,3 +138,21 @@ jobs:
           grep -q 'IRIS machine' smoke.log
           docker exec smoke sh -c 'ps -o user= -p $(pgrep -f supervisor.sh | head -1)' | grep -q iris
           docker rm -f smoke
+
+      - name: Smoke — the desktop image's screen, as the agent sees it
+        if: matrix.variant == 'desktop'
+        run: |
+          ref="${{ env.IMAGE }}:sha-${GITHUB_SHA::7}-desktop"
+          [ "${{ steps.plan.outputs.push }}" = "true" ] || ref="$(echo '${{ steps.meta.outputs.tags }}' | head -1)"
+          docker run -d --name desk "$ref"
+          sleep 20
+          ex() { docker exec -u iris -e DISPLAY=:99 desk bash -c "$1"; }
+          ex 'xdpyinfo | grep -q "1440x900 pixels"'
+          # The screen is served on 127.0.0.1 only: VNC 5900, the noVNC page 6080.
+          ex 'netstat -ltn | grep -E ":(5900|6080) " | awk "{print \$4}"' | tee ports.txt
+          ! grep -vE '^(127\.0\.0\.1|::1):' ports.txt
+          ex 'curl -fsS -o /dev/null http://127.0.0.1:6080/vnc.html'
+          ex '! pgrep -x xmessage'
+          # The agent's user opens a browser on it and can capture the screen.
+          ex 'iris-agent-run sh -c "chromium --user-data-dir=/data/agent/chrome about:blank >/data/agent/chrome.log 2>&1 &"; sleep 10; iris-agent-run xdotool search --onlyvisible --class chromium | grep -q . && iris-agent-run scrot -o /data/agent/shot.png'
+          docker rm -f desk
