@@ -7,4 +7,5 @@
 # this flag Chromium exits at once with "No usable sandbox!". The boundary is the container and the
 # iris-agent user, which can already run any command, not the browser's renderer sandbox.
 # --no-first-run: no welcome tab to click through before the agent's page.
-export CHROMIUM_FLAGS="$CHROMIUM_FLAGS --no-sandbox --no-first-run"
+# --start-maximized: the whole page is on the screen the agent looks at, not a window in one corner.
+export CHROMIUM_FLAGS="$CHROMIUM_FLAGS --no-sandbox --no-first-run --start-maximized"

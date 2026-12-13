@@ -70,7 +70,7 @@ jobs:
           node-version: '22'
 
       - name: Machine tests (boot contract, starter kits, scripts parse)
-        run: node --test machine/test/machine.test.js tests/cli-bootstrap-no-key.test.js
+        run: node --test machine/test/machine.test.js machine/test/screen-mcp.test.js tests/cli-bootstrap-no-key.test.js
 
       - id: plan
         name: Platforms and whether to push
@@ -155,4 +155,7 @@ jobs:
           ex '! pgrep -x xmessage'
           # The agent's user opens a browser on it and can capture the screen.
           ex 'iris-agent-run sh -c "chromium --user-data-dir=/data/agent/chrome about:blank >/data/agent/chrome.log 2>&1 &"; sleep 10; iris-agent-run xdotool search --onlyvisible --class chromium | grep -q . && iris-agent-run scrot -o /data/agent/shot.png'
+          # The engine's screen tools: the config names them and the engine connects to them.
+          ex 'cd /data/home/projects && timeout 60 iris-cli mcp list 2>&1' | tee mcp.txt
+          grep -q 'screen' mcp.txt && grep -q 'connected' mcp.txt
           docker rm -f desk

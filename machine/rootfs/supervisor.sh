@@ -53,6 +53,14 @@ seed_cli
 # The engine's IRIS provider (the only one enabled), refreshed on every start. Its key is
 # {env:IRIS_API_KEY}, set for the engine process only.
 cp -f "$M/opencode.json" "$XDG_CONFIG_HOME/opencode/opencode.json"
+# On the desktop image the engine also gets the screen tools (#196094): screen-mcp.js, an MCP server
+# the engine starts itself. It drives :99 and hands screenshots to the model.
+if [ -f "$M/DESKTOP" ]; then
+  node -e 'const fs=require("fs"),f=process.argv[1],c=JSON.parse(fs.readFileSync(f,"utf8"));
+    c.mcp=Object.assign({},c.mcp,{screen:{type:"local",command:["node","/opt/iris-machine/screen-mcp.js"],environment:{DISPLAY:":99"},enabled:true}});
+    fs.writeFileSync(f,JSON.stringify(c,null,2))' "$XDG_CONFIG_HOME/opencode/opencode.json" \
+    || log "WARNING: could not add the screen tools to the engine config"
+fi
 
 MACHINE_NAME="$(jget "$H/.iris/machine.json" name)"; MACHINE_NAME="${MACHINE_NAME:-iris-machine}"
 USER_ID="$(sed -n 's/^IRIS_USER_ID=//p' "$H/.iris/sdk/.env" 2>/dev/null | head -1)"
