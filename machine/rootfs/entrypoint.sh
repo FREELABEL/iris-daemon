@@ -76,6 +76,14 @@ else
   log "egress lock not applied (no NET_ADMIN here); relying on the provider's network isolation"
 fi
 
+# 4. What the customer asked to have on the machine (#196094: iris hive rent --packages/--brew/--agents).
+# The root half only: apt packages, and the iris-owned folders install-user.sh fills. WITHOUT the
+# secrets: apt runs other people's maintainer scripts. Never fatal: the machine boots regardless.
+if [ -n "${IRIS_INSTALL_APT:-}${IRIS_INSTALL_BREW:-}${IRIS_INSTALL_AGENTS:-}" ]; then
+  log "installing what was asked for (log: ~/.iris/logs/install.log)"
+  env -u NODE_API_KEY -u IRIS_API_KEY -u IRIS_SDK_TOKEN IRIS_HOME="$H" "$M/install-root.sh" || log "WARNING: install-root.sh failed"
+fi
+
 # Drop to iris with the secrets gone from the environment.
 exec env -u NODE_API_KEY -u IRIS_API_KEY -u IRIS_SDK_TOKEN HOME="$H" USER=iris LOGNAME=iris \
   "${DROP[@]}" "$M/supervisor.sh"

@@ -4,4 +4,8 @@
 # so the shared project folders (group iris-projects) stay readable by the engine.
 # The engine's form: `sudo -n -H -u iris-agent -- <cmd>` (or /usr/local/bin/iris-agent-run <cmd>).
 Defaults:iris !lecture, !requiretty, !use_pty, !mail_badpass, !syslog, env_reset, umask=0007, umask_override
+# The agent's commands find what was installed for it (#196094): coding agents in /data/tools, Homebrew.
+# Last on the path, so nothing there shadows a system command. Both are owned by iris, not writable by
+# iris-agent.
+Defaults:iris secure_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/data/tools/bin:/home/linuxbrew/.linuxbrew/bin:/home/linuxbrew/.linuxbrew/sbin"
 iris ALL=(iris-agent) NOPASSWD: ALL

@@ -70,7 +70,7 @@ jobs:
           node-version: '22'
 
       - name: Machine tests (boot contract, starter kits, scripts parse)
-        run: node --test machine/test/machine.test.js machine/test/screen-mcp.test.js tests/cli-bootstrap-no-key.test.js
+        run: node --test machine/test/machine.test.js machine/test/screen-mcp.test.js machine/test/install.test.js tests/cli-bootstrap-no-key.test.js
 
       - id: plan
         name: Platforms and whether to push

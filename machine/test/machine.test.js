@@ -128,7 +128,7 @@ test('kit: none installs nothing; a bad kit name is refused', () => {
 })
 
 test('shell scripts parse', () => {
-  for (const f of ['entrypoint.sh', 'supervisor.sh', 'iris-agent-run.sh', 'iris-cli-wrapper.sh', 'desktop.sh']) execFileSync('bash', ['-n', path.join(__dirname, '../rootfs', f)])
+  for (const f of ['entrypoint.sh', 'supervisor.sh', 'iris-agent-run.sh', 'iris-cli-wrapper.sh', 'desktop.sh', 'install-root.sh', 'install-user.sh']) execFileSync('bash', ['-n', path.join(__dirname, '../rootfs', f)])
   execFileSync('bash', ['-n', path.join(__dirname, 'agent-isolation.sh')])
 })
 

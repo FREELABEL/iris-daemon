@@ -39,6 +39,9 @@ The platform boots `COMPUTE_NODE_IMAGE`; set it to a version tag (`:X.Y.Z`), not
 | `IRIS_MACHINE_SIZE` | no | `small`, `medium`, `large`. Informational: the provider sets the real limits |
 | `PUSHER_KEY`, `PUSHER_CLUSTER` | no | task dispatch. The daemon also gets these from its first heartbeat |
 | `IRIS_PHONE_ACCESS` | no (default `on`) | `off` to not turn phone access on at first boot |
+| `IRIS_INSTALL_APT` | no | Debian packages, space- or comma-separated (`iris hive rent --packages`). Installed as root at boot, keys stripped; a redeploy loses them, so they are reinstalled on any boot where one is missing |
+| `IRIS_INSTALL_BREW` | no | Homebrew formulae (`--brew`). Homebrew is cloned into `/home/linuxbrew/.linuxbrew`, a link to `/data/linuxbrew`, the first time; kept across redeploys |
+| `IRIS_INSTALL_AGENTS` | no | `claude`, `codex` (`--agents`), from their official npm packages into `/data/tools`; kept across redeploys. `iris` is always there |
 | `IRIS_EGRESS_LOCK` | no (default `auto`) | `off` to skip the egress rules where they would apply |
 
 On every boot `configure.js` (as `iris`) writes these into `~/.iris/sdk/.env`, `~/.iris/config.json`

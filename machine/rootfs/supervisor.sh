@@ -216,6 +216,8 @@ run_daemon &
 # The kit does not wait for phone access (#195880).
 first_boot_phone &
 apply_kit &
+# The rest of what was asked for (#196094): coding agents and Homebrew, as iris, in the background.
+if [ -n "${IRIS_INSTALL_BREW:-}${IRIS_INSTALL_AGENTS:-}" ]; then "${NNP[@]}" "$M/install-user.sh" & fi
 # Trim the logs so the volume does not grow without bound.
 while true; do
   for f in "$H/.iris/logs/"*.log; do

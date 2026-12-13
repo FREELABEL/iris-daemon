@@ -100,7 +100,7 @@ RUN chmod 755 /opt/iris-machine/*.sh \
 # Everything the customer keeps lives on the one volume at /data: HOME is on it, so ~/.iris
 # (sign-in, node identity, chats, playbooks) and ~/projects survive restarts and redeploys.
 ENV HOME=/data/home \
-    PATH=/data/home/.iris/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    PATH=/data/home/.iris/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/data/tools/bin:/home/linuxbrew/.linuxbrew/bin:/home/linuxbrew/.linuxbrew/sbin \
     XDG_DATA_HOME=/data/home/.iris/xdg/data \
     XDG_STATE_HOME=/data/home/.iris/xdg/state \
     XDG_CONFIG_HOME=/data/home/.iris/xdg/config \
