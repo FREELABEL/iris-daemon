@@ -52,6 +52,9 @@ FROM ${NODE_IMAGE}
 ARG IRIS_VERSION=1.5.108
 ARG DESKTOP_VERSION=1.18.296
 ARG MACHINE_REVISION=dev
+# DESKTOP=1 builds the desktop image (#196094): a virtual screen, a window manager, a browser and a
+# localhost-only viewer. The default image stays as small as before.
+ARG DESKTOP=0
 # iptables is for the best-effort egress lock (works only where the platform grants NET_ADMIN).
 # Keys out of the agent's reach (#195839): the agent's commands run as iris-agent, which shares only
 # the project folders (group iris-projects) with the engine's user `iris`; both passwords locked.
@@ -73,6 +76,11 @@ COPY --from=engine /e/iris-cli /usr/local/bin/iris-cli
 COPY --from=daemon --chown=1000:1000 /opt/iris-daemon /opt/iris-daemon
 COPY machine/rootfs/ /opt/iris-machine/
 COPY machine/kits/ /opt/iris-machine/kits/
+RUN if [ "$DESKTOP" = "1" ]; then \
+      apt-get update && apt-get install -y --no-install-recommends \
+        xvfb x11-utils x11vnc fluxbox chromium xdotool scrot websockify novnc fonts-dejavu-core \
+      && rm -rf /var/lib/apt/lists/* && touch /opt/iris-machine/DESKTOP; \
+    fi
 # sudoers: iris may run commands as iris-agent, nothing else. sudo is then the only set-uid program
 # left, so nothing else can be used to gain privileges. The agent runs git in repos iris owns; without
 # safe.directory git refuses them ("dubious ownership").

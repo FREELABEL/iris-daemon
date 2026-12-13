@@ -1,0 +1,13 @@
+{
+  "name": "desktop",
+  "version": 1,
+  "title": "Desktop",
+  "description": "A screen for the agent (#196094): a virtual desktop with a browser, so an agent can use desktop apps on this machine while you watch. Needs the desktop image (built with DESKTOP=1); on any other image the kit adds its files and says the screen is missing.",
+  "files": [
+    "base"
+  ],
+  "playbooks": [
+    "getting-started-with-iris"
+  ],
+  "agents": []
+}

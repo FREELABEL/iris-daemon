@@ -195,6 +195,13 @@ apply_kit() {
 }
 
 trap 'kill 0' TERM INT
+# The screen (#196094): only on the desktop image. The engine is started after it with DISPLAY set, so
+# an agent's desktop and browser tools draw on it.
+if [ -f "$M/DESKTOP" ]; then
+  "${NNP[@]}" "$M/desktop.sh" &
+  export DISPLAY=:99
+  log "desktop: screen :99 starting (watch through the phone/relay; nothing listens publicly)"
+fi
 run_engine &
 watch_engine_restart &
 run_daemon &

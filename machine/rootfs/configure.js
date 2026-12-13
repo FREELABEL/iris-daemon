@@ -15,7 +15,7 @@
 const fs = require('fs')
 const path = require('path')
 
-const KITS = ['business', 'builder', 'none']
+const KITS = ['business', 'builder', 'none', 'desktop']
 const SIZES = ['small', 'medium', 'large']
 
 function slug (s, max = 40) {

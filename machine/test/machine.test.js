@@ -83,7 +83,7 @@ test('configure: an unknown kit falls back to none, with a warning', () => {
 })
 
 test('every kit file is valid and every listed folder exists', () => {
-  for (const name of ['none', 'business', 'builder']) {
+  for (const name of ['none', 'business', 'builder', 'desktop']) {
     const kit = loadKit(name, KITS)
     assert.ok(Array.isArray(kit.playbooks) && Array.isArray(kit.files))
     for (const dir of kit.files) assert.ok(fs.existsSync(path.join(KITS, 'files', dir)), `${name}: files/${dir}`)
@@ -128,7 +128,7 @@ test('kit: none installs nothing; a bad kit name is refused', () => {
 })
 
 test('shell scripts parse', () => {
-  for (const f of ['entrypoint.sh', 'supervisor.sh', 'iris-agent-run.sh', 'iris-cli-wrapper.sh']) execFileSync('bash', ['-n', path.join(__dirname, '../rootfs', f)])
+  for (const f of ['entrypoint.sh', 'supervisor.sh', 'iris-agent-run.sh', 'iris-cli-wrapper.sh', 'desktop.sh']) execFileSync('bash', ['-n', path.join(__dirname, '../rootfs', f)])
   execFileSync('bash', ['-n', path.join(__dirname, 'agent-isolation.sh')])
 })
 
@@ -321,4 +321,18 @@ test('cli: the image installs the CLI outside /usr/local/bin and puts ~/.iris/bi
   const sv = fs.readFileSync(path.join(__dirname, '../rootfs/supervisor.sh'), 'utf-8')
   assert.doesNotMatch(sv, /ln -s \/usr\/local\/bin\/iris/)
   assert.match(sv, /^seed_cli$/m)
+})
+
+// #196094 — the screen. Checked as text, like agent isolation: the full check runs on a built desktop image.
+test('desktop: packages only in the desktop image, and the screen is never served publicly', () => {
+  const dockerfile = fs.readFileSync(path.join(__dirname, '../Dockerfile'), 'utf-8')
+  assert.match(dockerfile, /ARG DESKTOP=0/, 'the default image has no desktop')
+  assert.match(dockerfile, /if \[ "\$DESKTOP" = "1" \][\s\S]*xvfb[\s\S]*touch \/opt\/iris-machine\/DESKTOP/, 'packages and the marker only under DESKTOP=1')
+  const sh = fs.readFileSync(path.join(__dirname, '../rootfs/desktop.sh'), 'utf-8')
+  assert.match(sh, /x11vnc[^\n]*-localhost/, 'VNC bound to localhost')
+  assert.match(sh, /websockify[^\n]*127\.0\.0\.1:6080/, 'the viewer bound to localhost')
+  assert.doesNotMatch(sh, /0\.0\.0\.0/, 'nothing listens on every interface')
+  assert.match(sh, /Xvfb[^\n]*-nolisten tcp/, 'the X server takes no TCP clients')
+  const sup = fs.readFileSync(path.join(__dirname, '../rootfs/supervisor.sh'), 'utf-8')
+  assert.match(sup, /if \[ -f "\$M\/DESKTOP" \][\s\S]*desktop\.sh[\s\S]*export DISPLAY=:99[\s\S]*run_engine &/, 'the screen starts before the engine, which gets the display')
 })
