@@ -344,6 +344,7 @@ test('desktop: the browser starts under no-new-privileges, and nothing covers th
   assert.match(dockerfile, /if \[ "\$DESKTOP" = "1" \][\s\S]*chromium-flags \/etc\/chromium\.d\/iris-machine[\s\S]*touch \/opt\/iris-machine\/DESKTOP/, 'the flags are installed, on the desktop image only')
   const flags = fs.readFileSync(path.join(__dirname, '../rootfs/chromium-flags'), 'utf-8')
   assert.match(flags, /^export CHROMIUM_FLAGS="\$CHROMIUM_FLAGS [^"]*--no-sandbox/m, 'appends to the Debian flags, not replaces them')
+  assert.match(flags, /^export CHROMIUM_FLAGS="[^"]*--test-type/m, 'no --no-sandbox warning bar over the screen the agent and the owner see')
   const sh = fs.readFileSync(path.join(__dirname, '../rootfs/desktop.sh'), 'utf-8')
   assert.match(sh, /grep -v '\^background'[\s\S]*background: flat[\s\S]*session\.styleFile[\s\S]*keep fluxbox/, 'fluxbox starts on a style with no wallpaper image (an overlay is applied too late on a new X server)')
 })
