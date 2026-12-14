@@ -666,6 +666,27 @@ function statusForExit (type, exitCode) {
   return NONZERO_IS_FAILURE.has(type) ? 'failed' : 'completed_with_warnings'
 }
 
+/**
+ * The command for a playbook_run task (#196683). A playbook its owner published and Hive sent here
+ * used to fail with "not installed on this machine", so a schedule that names no machine worked
+ * only on machines someone had set up by hand: the opposite of routing to any machine.
+ *
+ * Now, when this machine has no copy, it installs the published one first, then runs it. This is
+ * no new power: the task comes from the node owner's own account, over the same channel that
+ * already runs shell (`shell`, `sandbox_execute`). It never overwrites a local copy (no --force),
+ * so edits on a development machine survive, and install output goes to stderr so the run's
+ * --json stdout stays clean. Windows has no `sh`, so there it runs as before.
+ */
+function playbookRunCommand (irisPath, name, extraArgs = [], platform = process.platform) {
+  const runArgs = ['playbook', 'run', name, ...extraArgs, '--yes', '--json']
+  if (platform === 'win32') return { cmd: irisPath, args: runArgs }
+  const script = 'I="$1"; N="$2"; shift 2; ' +
+    '"$I" playbook show "$N" >/dev/null 2>&1 || ' +
+    '{ echo "playbook $N is not on this machine; installing the published copy" >&2; "$I" playbook install "$N" --global --no-sync >&2 || true; }; ' +
+    'exec "$I" playbook run "$N" "$@"'
+  return { cmd: 'sh', args: ['-c', script, 'sh', irisPath, name, ...extraArgs, '--yes', '--json'] }
+}
+
 // The folder a playbook_run task runs in, so `iris playbook run` finds a project's own
 // .iris/playbooks/ and the files it reads relative to the repo. Was assigned to an undeclared
 // `cwd` and threw "cwd is not defined" on every task that set it (#191214). Returns null when
@@ -2422,8 +2443,7 @@ class TaskExecutor {
               skillArgs.push(`--${key}=${String(value)}`)
             }
           }
-          cmd = irisPath
-          args = ['playbook', 'run', skillName, ...skillArgs, '--yes', '--json']
+          ;({ cmd, args } = playbookRunCommand(irisPath, skillName, skillArgs))
           // Run in the project root if given (so playbooks can find .iris/playbooks/)
           const playbookCwd = resolvePlaybookCwd(task.config)
           if (playbookCwd) workspace.projectDir = playbookCwd
@@ -6276,4 +6296,4 @@ function decryptLegacyCbc(fullPath, safeName, config) {
   }
 }
 
-module.exports = { getCampaignConfigs, _resetCampaignConfigCache, resolveSomCampaign, fetchSomCampaignSwitches, ensureSomSessions, accountEnvForScripts, TaskExecutor, envelopeBind, openEnvelopeBuffers, ENVELOPE_VERSION, ensureScriptToken, resolveUserScriptBySlug, resolveUserScriptAssets, somConfigCandidates, getSomPreflightCheck, statusForExit, resolvePlaybookCwd, headedDisplayPrefix, INBOX_SCAN_ACCOUNT_TIMEOUT_MS }
+module.exports = { getCampaignConfigs, _resetCampaignConfigCache, resolveSomCampaign, fetchSomCampaignSwitches, ensureSomSessions, accountEnvForScripts, TaskExecutor, envelopeBind, openEnvelopeBuffers, ENVELOPE_VERSION, ensureScriptToken, resolveUserScriptBySlug, resolveUserScriptAssets, somConfigCandidates, getSomPreflightCheck, statusForExit, resolvePlaybookCwd, playbookRunCommand, headedDisplayPrefix, INBOX_SCAN_ACCOUNT_TIMEOUT_MS }
