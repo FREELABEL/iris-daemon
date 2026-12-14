@@ -2064,6 +2064,7 @@ class TaskExecutor {
           hiveBrowserData = await require('./browser-agent-extras').collectData(task, {
             workspaceDir: workspace.dir,
             session: task._hiveBrowserSession,
+            browserSession: task._browserSession || null,
             phi,
             upload: async (files) => {
               const r = await this.cloud.post(`/api/v6/node-agent/tasks/${taskId}/artifacts`, { files })
@@ -2918,6 +2919,34 @@ class TaskExecutor {
           if (shot) {
             batch = batch.concat([shot.command])
             task.config.env_vars = { ...(task.config.env_vars || {}), AGENT_BROWSER_SCREENSHOT_FORMAT: 'jpeg', AGENT_BROWSER_SCREENSHOT_QUALITY: '70' }
+          }
+
+          // #196662 B9: a browser you keep talking to. The lines run in the session's OWN browser
+          // (agent-browser --session iris-<id>), through browser-session-run.js, which also does the
+          // tab-group steps agent-browser has no verb for (B13). The id must be in this machine's
+          // registry and belong to this task's user — prepare() refuses anything else.
+          const browserSessions = require('./browser-sessions')
+          if (task.config.hive_browser && task.config.hive_browser.session) {
+            let prepared
+            try {
+              prepared = browserSessions.prepare(task, batch, { version, bail: bail.length > 0 })
+            } catch (e) {
+              reject(e)
+              return
+            }
+            task._browserSession = { id: prepared.plan.id, op: prepared.plan.op, idle_min: prepared.entry.idle_min }
+            const planFile = path.join(workspace.dir, 'browser-session-plan.json')
+            fs.writeFileSync(planFile, JSON.stringify(prepared.plan), { mode: 0o600 })
+            console.log(`[executor] browser_agent: session ${prepared.plan.id} ${prepared.plan.op}, ${prepared.plan.lines.length} line(s) via agent-browser@${version}`)
+            cmd = process.execPath
+            args = [browserSessions.RUNNER, planFile]
+            workspace.projectDir = workspace.dir
+            break
+          }
+          if (commands.some(browserSessions.isGroupLine)) {
+            reject(new Error('Tab groups need a browser session (its browser carries the IRIS tab-groups helper). ' +
+              'Start one: iris hive browser session start --node <machine>, then: iris hive browser session send <id> --steps "group new …"'))
+            return
           }
 
           console.log(`[executor] browser_agent: ${batch.length} command(s) via agent-browser@${version}`)

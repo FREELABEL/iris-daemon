@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "IRIS tab groups",
+  "description": "Loaded only into IRIS's own automation browser (iris hive browser session). Lets the IRIS daemon on this machine name, color and collapse tab groups. Never installed in your everyday Chrome.",
+  "version": "1.0.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvXK+mEZmeY7yxukknMMeiM+SMKsKUOt4U/nNV80rtbCF/HwdBTc8pgc1RTtt0fgTsYo7xilJcfp5/pyjjRoME9NoEFaJYbidWiLqyUT8b+ikX7+wxNcjw8k8IFGz4pZrQ6Gxv7TVmhhhpVfwjjShjROqOdZmGkqoN9GEi9QwYZqUwcooJLBliSmgQBiRiPiQBUgSrXzIuqdyTnpFL+zcaQ4IHD+rk97g5Y9ygS/+KnZNThj0wnOc+sW7kQbWS6yEwyDKJKGuUAuCdrrViZGM1KjIuzf4F3jy5ky53IFlQRmgq6Wx4No4LFd9QvSATUNrwEn2Tz1x94Husz9h6XBRbwIDAQAB",
+  "minimum_chrome_version": "120",
+  "permissions": ["tabGroups", "tabs", "debugger", "alarms"],
+  "background": { "service_worker": "iris-sw.js" }
+}
