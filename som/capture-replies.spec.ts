@@ -1,3 +1,4 @@
+import * as os from 'os';
 /**
  * Standalone reply capture — read every DM thread, write replies to the CRM, send nothing.
  *
@@ -189,6 +190,11 @@ test('Capture Instagram replies — every account, read-only', async ({ browser 
   // Each account is isolated: a logged-out or broken one is reported and the next is still read (#191634).
   const rows = await runCaptureAccounts(list, entry => captureAccount(browser, entry, summary), async (entry, row) => {
     console.log(`  CAPTURE FAILED (${row.status}) for @${entry.account} / Board ${entry.boardId}: ${row.detail}`);
+    // #196684: the exact reason, for the run report that coverage shows (report-capture-runs.py).
+    try {
+      fs.appendFileSync(path.join(os.homedir(), '.iris/data/reply-capture-failures.jsonl'),
+        JSON.stringify({ at: new Date().toISOString(), account: entry.account, status: row.status, detail: String(row.detail ?? '').slice(0, 400) }) + '\n');
+    } catch {}
     await sendDiscordAlert(DISCORD_WEBHOOK, `**IG Reply Capture — ${row.status}** @${entry.account} / Board ${entry.boardId}\n${row.detail}`);
   });
   console.log(`\nCAPTURE SUMMARY ${JSON.stringify(summary)}`);
