@@ -54,8 +54,10 @@ function sourceOf (task) {
 }
 
 function describeJob (task, now = Date.now()) {
-  const label = LABELS[task.type] || task.type
-  const args = String(task.prompt || '').replace(/\s+/g, ' ').trim().slice(0, 80)
+  // `iris hive browser read|shot|steps|tabs` (#196662) says what it does: "Browser: read x.com".
+  const hiveLabel = require('./browser-agent-extras').jobLabel(task)
+  const label = hiveLabel || LABELS[task.type] || task.type
+  const args = String(task.prompt || '').replace(/\s+/g, ' ').trim().slice(0, hiveLabel ? 160 : 80)
   const age = ageMinutes(task, now)
   const waited = age !== null && age >= 2 ? `, queued ${age < 90 ? `${Math.round(age)} min` : `${Math.round(age / 60)} h`} ago` : ''
   return {

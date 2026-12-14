@@ -108,10 +108,14 @@ test('cookies are seeded AFTER an open, not before it', () => {
   // Network.setCookies fails with "Invalid cookie fields" when no page is open — a message that
   // names the wrong thing entirely. Seeding first, which is the obvious order, fails on every
   // cold browser.
+  // #196662: the order lives in browser-agent-extras.seedOrder (after the FIRST open, wherever it
+  // is); its behaviour is pinned in browser-agent-extras.test.js. Here: the lane uses it.
   assert.ok(
-    agentCase.includes('[commands[0]].concat(preamble).concat(commands)'),
+    agentCase.includes('hiveBrowser.seedOrder(commands, preamble)'),
     'preamble still runs before the first open'
   )
+  const { seedOrder } = require('../daemon/browser-agent-extras')
+  assert.deepStrictEqual(seedOrder(['open u', 'read'], ['seed']), ['open u', 'seed', 'open u', 'read'], 'preamble still runs before the first open')
 })
 
 test('a session with no leading open explains itself instead of emitting a doomed command', () => {
