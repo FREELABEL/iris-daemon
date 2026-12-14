@@ -64,3 +64,28 @@ test('a name with shell characters stays one argument', { skip: process.platform
 test('on Windows it runs the playbook directly, as before', () => {
   assert.deepStrictEqual(playbookRunCommand('iris.exe', 'p', ['--a=1'], 'win32'), { cmd: 'iris.exe', args: ['playbook', 'run', 'p', '--a=1', '--yes', '--json'] })
 })
+
+/* #196683 — Windows: the same install-if-missing, in JS (qb-host-vanguard failed without it). */
+const { ensurePlaybookInstalled } = require('../daemon/task-executor')
+
+function fakeRun (installed, installOk = true) {
+  const calls = []
+  return { calls, run: async (bin, args) => { calls.push(args.join(' ')); if (args[1] === 'show') return { code: installed ? 0 : 1 }; return installOk ? { code: 0 } : { code: 1, stderr: 'boom\nnetwork down' } } }
+}
+
+test('windows: a missing playbook is installed before the run', async () => {
+  const f = fakeRun(false)
+  assert.strictEqual(await ensurePlaybookInstalled('iris.exe', 'gmail-collect', { run: f.run }), 'installed')
+  assert.deepStrictEqual(f.calls, ['playbook show gmail-collect', 'playbook install gmail-collect --global --no-sync'])
+})
+
+test('windows: a playbook already here is left alone', async () => {
+  const f = fakeRun(true)
+  assert.strictEqual(await ensurePlaybookInstalled('iris.exe', 'p', { run: f.run }), 'present')
+  assert.deepStrictEqual(f.calls, ['playbook show p'])
+})
+
+test('windows: a failed install is reported, never thrown', async () => {
+  const f = fakeRun(false, false)
+  assert.strictEqual(await ensurePlaybookInstalled('iris.exe', 'p', { run: f.run }), 'install-failed: network down')
+})

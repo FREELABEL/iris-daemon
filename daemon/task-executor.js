@@ -677,6 +677,27 @@ function statusForExit (type, exitCode) {
  * so edits on a development machine survive, and install output goes to stderr so the run's
  * --json stdout stays clean. Windows has no `sh`, so there it runs as before.
  */
+/**
+ * The same install-if-missing as playbookRunCommand's `sh` wrapper, in JS, for Windows (#196683):
+ * qb-host-vanguard (win32) took schedule #1123 after #172 and still failed "not installed", because
+ * the wrapper is skipped where there is no `sh`. Returns 'present', 'installed' or
+ * 'install-failed: …'. Never throws: the run that follows reports the real error.
+ */
+function ensurePlaybookInstalled (irisPath, name, { cwd, run = defaultIrisRun } = {}) {
+  return run(irisPath, ['playbook', 'show', name], { cwd }).then((shown) => {
+    if (shown.code === 0) return 'present'
+    return run(irisPath, ['playbook', 'install', name, '--global', '--no-sync'], { cwd }).then((r) =>
+      r.code === 0 ? 'installed' : `install-failed: ${String(r.stderr || r.stdout || '').trim().split('\n').pop().slice(0, 200)}`)
+  }).catch((e) => `install-failed: ${e.message}`)
+}
+
+function defaultIrisRun (bin, args, { cwd } = {}) {
+  return new Promise((resolve) => {
+    require('child_process').execFile(bin, args, { cwd, timeout: 120000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) =>
+      resolve({ code: err ? (typeof err.code === 'number' ? err.code : 1) : 0, stdout, stderr }))
+  })
+}
+
 function playbookRunCommand (irisPath, name, extraArgs = [], platform = process.platform) {
   const runArgs = ['playbook', 'run', name, ...extraArgs, '--yes', '--json']
   if (platform === 'win32') return { cmd: irisPath, args: runArgs }
@@ -2448,6 +2469,11 @@ class TaskExecutor {
           // Run in the project root if given (so playbooks can find .iris/playbooks/)
           const playbookCwd = resolvePlaybookCwd(task.config)
           if (playbookCwd) workspace.projectDir = playbookCwd
+          // Windows has no `sh` for playbookRunCommand's install-if-missing, so do it here.
+          if (process.platform === 'win32') {
+            const got = await ensurePlaybookInstalled(irisPath, skillName, { cwd: playbookCwd || undefined })
+            if (got !== 'present') console.log(`[executor] playbook ${skillName}: ${got}`)
+          }
           break
         }
 
@@ -6325,4 +6351,4 @@ function decryptLegacyCbc(fullPath, safeName, config) {
   }
 }
 
-module.exports = { getCampaignConfigs, _resetCampaignConfigCache, resolveSomCampaign, fetchSomCampaignSwitches, ensureSomSessions, accountEnvForScripts, TaskExecutor, envelopeBind, openEnvelopeBuffers, ENVELOPE_VERSION, ensureScriptToken, resolveUserScriptBySlug, resolveUserScriptAssets, somConfigCandidates, getSomPreflightCheck, statusForExit, resolvePlaybookCwd, playbookRunCommand, headedDisplayPrefix, INBOX_SCAN_ACCOUNT_TIMEOUT_MS }
+module.exports = { getCampaignConfigs, _resetCampaignConfigCache, resolveSomCampaign, fetchSomCampaignSwitches, ensureSomSessions, accountEnvForScripts, TaskExecutor, envelopeBind, openEnvelopeBuffers, ENVELOPE_VERSION, ensureScriptToken, resolveUserScriptBySlug, resolveUserScriptAssets, somConfigCandidates, getSomPreflightCheck, statusForExit, resolvePlaybookCwd, playbookRunCommand, ensurePlaybookInstalled, headedDisplayPrefix, INBOX_SCAN_ACCOUNT_TIMEOUT_MS }
