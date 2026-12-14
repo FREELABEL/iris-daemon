@@ -608,6 +608,32 @@ class Daemon {
       console.error(`[phone] not started: ${e.message}`)
       this.phone = null
     }
+    // #196662 B9: close `iris hive browser session`s nobody has used for their idle time (default
+    // 15 min). agent-browser's own --idle-timeout is the backstop while this daemon is down.
+    try {
+      const browserSessions = require('./browser-sessions')
+      const sweepBrowserSessions = () => {
+        try {
+          const closed = browserSessions.sweep({
+            close: (e) => {
+              const { spawn } = require('child_process')
+              const version = process.env.AGENT_BROWSER_VERSION || 'latest'
+              const child = spawn(process.platform === 'win32' ? 'npx.cmd' : 'npx', ['-y', `agent-browser@${version}`, '--session', e.name, 'close'],
+                { stdio: 'ignore', detached: true, shell: process.platform === 'win32' })
+              child.on('error', () => {})
+              child.unref()
+            }
+          })
+          if (closed.length) console.log(`[browser-sessions] closed idle session(s): ${closed.join(', ')}`)
+        } catch (e) {
+          console.error(`[browser-sessions] sweep failed: ${e.message}`)
+        }
+      }
+      this._browserSessionTimer = setInterval(sweepBrowserSessions, 60000)
+      if (this._browserSessionTimer.unref) this._browserSessionTimer.unref()
+    } catch (e) {
+      console.error(`[browser-sessions] not started: ${e.message}`)
+    }
     this.heartbeat.getStateCallback = () => ({
       capacity: this.resourceMonitor ? this.resourceMonitor.getCapacity() : null,
       // Re-sent on EVERY heartbeat, not just at registration. Sending it once at startup
@@ -679,6 +705,20 @@ class Daemon {
       // Background auto-update (#195099): on or off, last check, last result (from → to). The hub
       // keeps only whitelisted keys; until this one is, it is visible locally (iris hive doctor).
       ...(this.autoUpdate ? { daemon_auto_update: this.autoUpdate.report() } : {}),
+      // #196662 B9/B10: open `iris hive browser session`s (ids and times, at most 10 — never a
+      // token or a page) and the SITE NAMES this machine holds a saved sign-in for (file names in
+      // ~/.iris/sessions — never a cookie). `session list` reads the first from any machine;
+      // `--node auto --as <site>` uses the second to pick the machine that has the sign-in.
+      ...(() => {
+        try {
+          return {
+            browser_sessions: require('./browser-sessions').report(),
+            browser_signins: require('./browser-agent-extras').savedSiteNames()
+          }
+        } catch (e) {
+          return {}
+        }
+      })(),
       // Separate from the package version on purpose: this is the CONTRACT version for what
       // the daemon can serve. Bump it when capabilities change, so the cloud can answer "is
       // this node new enough for X" without string-comparing release numbers.
@@ -3526,6 +3566,7 @@ LIMIT ${limit}
     if (this._inferenceTimer) clearInterval(this._inferenceTimer)
     if (this.inference) this.inference.stop()
     if (this._phoneTimer) clearInterval(this._phoneTimer)
+    if (this._browserSessionTimer) clearInterval(this._browserSessionTimer)
     if (this._accessTimer) clearInterval(this._accessTimer)
     if (this.phone) this.phone.stop()
     if (this.meshLlm) this.meshLlm.stop()

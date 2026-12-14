@@ -105,13 +105,15 @@ const INLINE_MAX = 8 * 1024 * 1024 // bytes of image; base64 is ~4/3 of this
  * The structured part of a browser_agent result: which sign-in was used and the screenshot.
  * `upload(files)` → [{filename,url}] (the task's artifacts endpoint) — injected so tests run offline.
  */
-async function collectData (task, { workspaceDir, session, phi = false, upload, readFile = fs.readFileSync, exists = fs.existsSync } = {}) {
+async function collectData (task, { workspaceDir, session, browserSession = null, phi = false, upload, readFile = fs.readFileSync, exists = fs.existsSync } = {}) {
   const hb = (task && task.config && task.config.hive_browser) || null
   if (!hb) return null
   const data = {
     hive_browser: 1,
     session: { site: hb.site || null, source: (session && session.source) || null, missing: (session && session.missing) || null }
   }
+  // #196662 B9: which browser session this ran in (its id — never its token).
+  if (browserSession && browserSession.id) data.browser_session = { id: browserSession.id, op: browserSession.op, idle_min: browserSession.idle_min }
   const plan = screenshotPlan(task, workspaceDir)
   if (!plan) return data
   if (phi) { data.screenshot = { error: 'kept on the machine: this job is inside a patient-data boundary' }; return data }
@@ -157,4 +159,28 @@ function jobLabel (task) {
   return `Browser: ${hb.mode}${host ? ' ' + host : ''}${hb.site ? ` (signed in as ${hb.site})` : ''}`
 }
 
-module.exports = { seedOrder, sessionNames, onSignInHost, resolveSession, screenshotPlan, shotIsPrivate, collectData, jobLabel, INLINE_MAX }
+const MAX_SITE_NAMES = 50
+
+/**
+ * #196662 B10: which sites this machine holds a saved sign-in for — NAMES ONLY, from the file names
+ * in ~/.iris/sessions (the folder `iris hive browser import|login` and `--as` use). Never opens a
+ * file, never reports a cookie. Aliases fold to one name (twitter.json → x), so the hub can steer
+ * `--node auto --as x` to a machine that has it. At most MAX_SITE_NAMES, sorted.
+ */
+function savedSiteNames ({ home = os.homedir(), readdir = fs.readdirSync } = {}) {
+  let files
+  try { files = readdir(path.join(home, '.iris', 'sessions')) } catch { return [] }
+  const out = new Set()
+  for (const f of files) {
+    const m = /^(.+)\.json$/i.exec(String(f))
+    if (!m) continue
+    const names = sessionNames(m[1])
+    if (!names.length) continue
+    let site = names[0]
+    for (const [canon, list] of Object.entries(ALIASES)) if (list.includes(site)) site = canon
+    out.add(site)
+  }
+  return [...out].sort().slice(0, MAX_SITE_NAMES)
+}
+
+module.exports = { savedSiteNames, MAX_SITE_NAMES, seedOrder, sessionNames, onSignInHost, resolveSession, screenshotPlan, shotIsPrivate, collectData, jobLabel, INLINE_MAX }
