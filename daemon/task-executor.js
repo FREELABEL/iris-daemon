@@ -2057,6 +2057,24 @@ class TaskExecutor {
         }
       }
 
+      // #196662: `iris hive browser` jobs — which sign-in was used, and the screenshot.
+      let hiveBrowserData = null
+      if (task.type === 'browser_agent' && task.config?.hive_browser) {
+        try {
+          hiveBrowserData = await require('./browser-agent-extras').collectData(task, {
+            workspaceDir: workspace.dir,
+            session: task._hiveBrowserSession,
+            phi,
+            upload: async (files) => {
+              const r = await this.cloud.post(`/api/v6/node-agent/tasks/${taskId}/artifacts`, { files })
+              return (r && r.cdn_urls) || []
+            }
+          })
+        } catch (e) {
+          hiveBrowserData = { hive_browser: 1, screenshot: { error: e.message } }
+        }
+      }
+
       await this.cloud.submitResult(taskId, {
         status: wireStatus,
         output: truncatedOutput,
@@ -2075,6 +2093,7 @@ class TaskExecutor {
         // #187919: where the portal run got to, so a retry (and the person deciding on one) knows
         // it resumes at record N. Counts and indexes only — safe even for a PHI task.
         ...(portalRun ? { data: { portal_run: portalCheckpoint.safeSummary(portalCheckpoint.readSummary(portalRun.file)) } } : {}),
+        ...(hiveBrowserData ? { data: hiveBrowserData } : {}),
         metadata: {
           // WHICH MACHINE ACTUALLY RAN THIS (#182312). A task dispatched to one node executed
           // on another, and nothing in the result said so — three selftest runs scored 6/8,
@@ -2822,7 +2841,17 @@ class TaskExecutor {
           //
           // agent-browser does accept a flat cookie array, so translate. The profile-directory
           // case has no equivalent and is skipped with a reason rather than half-attempted.
-          const sessionFile = process.env.BROWSER_SESSION_FILE || (task.config && task.config.session_file)
+          //
+          // #196662: resolveSession also reads the VAULT session the executor fetched for
+          // config.bloq_id + platform (task.config.env_vars — this lane used to read only
+          // process.env, so a vault sign-in never reached it) and, for `iris hive browser --as
+          // <site>`, ~/.iris/sessions/<site>.json on this machine.
+          const hiveBrowser = require('./browser-agent-extras')
+          const session = hiveBrowser.resolveSession(task)
+          task._hiveBrowserSession = session
+          if (session.missing) console.log(`[executor] browser_agent: no saved sign-in for "${session.missing}" on this machine — running signed out`)
+          else if (session.source) console.log(`[executor] browser_agent: sign-in from ${session.source}`)
+          const sessionFile = session.file
           const preamble = []
           if (sessionFile && fs.existsSync(sessionFile)) {
             if (fs.statSync(sessionFile).isDirectory()) {
@@ -2882,6 +2911,15 @@ class TaskExecutor {
             batch = commands
           } else {
             batch = commands
+          }
+
+          // #196662: `iris hive browser shot` — the screenshot goes to a file in this task's
+          // workspace (an absolute path: agent-browser's own background process may have started
+          // in another task's directory), JPEG to keep it small; collectData sends it back.
+          const shot = hiveBrowser.screenshotPlan(task, workspace.dir)
+          if (shot) {
+            batch = batch.concat([shot.command])
+            task.config.env_vars = { ...(task.config.env_vars || {}), AGENT_BROWSER_SCREENSHOT_FORMAT: 'jpeg', AGENT_BROWSER_SCREENSHOT_QUALITY: '70' }
           }
 
           console.log(`[executor] browser_agent: ${batch.length} command(s) via agent-browser@${version}`)
