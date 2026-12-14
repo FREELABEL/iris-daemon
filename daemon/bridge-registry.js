@@ -220,6 +220,11 @@ const PROVIDERS = {
     // offered search_messages/get_messages/send_message while the rail had only
     // list_conversations/resolve_handle — so five advertised functions were uncallable
     // (#178748). The published names win; the rail conforms.
+    // WHOSE Messages: the handles this Mac sends from (#196678), so work is routed to the Mac
+    // that holds the right Apple ID, not just any Mac with Messages. Read-only, cached.
+    accounts () {
+      return require('./imessage-accounts').imessageAccountsSnapshot()
+    },
     functions: {
       list_conversations: { method: 'GET', path: '/api/imessage/conversations' },
       search_messages: { method: 'GET', path: '/api/imessage/search' },
@@ -335,7 +340,7 @@ function capabilities () {
     }
     // WHICH mailboxes, not just "has Mail" (#191879): the CLI routes `--mail-account <address>`
     // to the Mac that holds it. Names, ids and addresses only; read from a background cache.
-    if (key === 'apple_mail' && typeof provider.accounts === 'function') {
+    if ((key === 'apple_mail' || key === 'imessage') && typeof provider.accounts === 'function') {
       try {
         Object.assign(out[key], provider.accounts())
       } catch (e) {
