@@ -136,6 +136,18 @@ async function collectData (task, { workspaceDir, session, phi = false, upload, 
   return data
 }
 
+/**
+ * Cookies need a page, so the seed goes after the FIRST `open` and that open runs again, so the
+ * page loads signed in. Commands before it (a marker eval, `tab t2`) run first, unchanged.
+ * Returns `commands` itself (same array) when there is nothing to seed or no `open` to borrow.
+ */
+function seedOrder (commands, preamble) {
+  if (!preamble || !preamble.length) return commands
+  const i = commands.findIndex(c => /^open\s+/i.test(c || ''))
+  if (i < 0) return commands
+  return commands.slice(0, i + 1).concat(preamble).concat(commands.slice(i))
+}
+
 /** "Browser: read x.com" — what the job notice on a Mac says for one of these jobs. */
 function jobLabel (task) {
   const hb = task && task.config && task.config.hive_browser
@@ -145,4 +157,4 @@ function jobLabel (task) {
   return `Browser: ${hb.mode}${host ? ' ' + host : ''}${hb.site ? ` (signed in as ${hb.site})` : ''}`
 }
 
-module.exports = { sessionNames, onSignInHost, resolveSession, screenshotPlan, shotIsPrivate, collectData, jobLabel, INLINE_MAX }
+module.exports = { seedOrder, sessionNames, onSignInHost, resolveSession, screenshotPlan, shotIsPrivate, collectData, jobLabel, INLINE_MAX }

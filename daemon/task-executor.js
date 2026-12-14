@@ -2897,20 +2897,18 @@ class TaskExecutor {
           // afterwards so the page they asked for loads WITH the cookies rather than before them.
           // Costs one extra navigation; the alternative is a lane that silently browses signed
           // out, which is the failure this whole session keeps finding.
-          let batch
-          if (preamble.length && /^open\s+/i.test(commands[0] || '')) {
-            batch = [commands[0]].concat(preamble).concat(commands)
-          } else if (preamble.length) {
-            // No leading `open` to borrow. Seeding would fail on a cold browser, so skip it and
+          //
+          // #196662: the borrowed `open` is the FIRST open, wherever it is — `iris hive browser`
+          // starts with a marker eval or a `tab <id>` switch, and those must not cost the sign-in.
+          let batch = hiveBrowser.seedOrder(commands, preamble)
+          if (preamble.length && batch === commands) {
+            // No `open` to borrow. Seeding would fail on a cold browser, so skip it and
             // say why rather than emitting a command that dies at step one.
             console.log(
-              '[executor] browser_agent: session present but the first command is not an `open`, ' +
-              'so cookies cannot be seeded (they need a page). Start the command list with ' +
+              '[executor] browser_agent: session present but no command is an `open`, ' +
+              'so cookies cannot be seeded (they need a page). Include ' +
               '`open <url>` on the target domain to run authenticated.'
             )
-            batch = commands
-          } else {
-            batch = commands
           }
 
           // #196662: `iris hive browser shot` — the screenshot goes to a file in this task's

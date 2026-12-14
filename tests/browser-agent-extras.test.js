@@ -92,3 +92,14 @@ test('the Mac notice says "Browser: read x.com" and shows the steps', () => {
   assert.match(job.message, /^open https:\/\/x.com\/a read/)
   assert.strictEqual(consent.describeJob({ type: 'browser_agent', prompt: 'tab list' }).title, 'IRIS · Browser agent')
 })
+
+test('the sign-in is seeded after the first open, wherever it is, and that open runs again', () => {
+  const seed = ['cookies set --curl "/w/c.json"']
+  assert.deepStrictEqual(x.seedOrder(['open https://x.com', 'read'], seed), ['open https://x.com', seed[0], 'open https://x.com', 'read'])
+  assert.deepStrictEqual(x.seedOrder(['eval -b AA', 'tab t2', 'open https://x.com', 'read'], seed),
+    ['eval -b AA', 'tab t2', 'open https://x.com', seed[0], 'open https://x.com', 'read'])
+  const noOpen = ['tab list']
+  assert.strictEqual(x.seedOrder(noOpen, seed), noOpen, 'nothing to borrow: unchanged')
+  const cmds = ['open https://e.com']
+  assert.strictEqual(x.seedOrder(cmds, []), cmds)
+})
