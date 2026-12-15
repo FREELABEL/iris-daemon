@@ -63,4 +63,14 @@ else
 fi
 RC=$?
 python3 -I "$HOME/.iris/bridge/som/report-capture-runs.py" "$START" "$RC"
+
+# Comments on our recent posts, same accounts and sessions (#196665). It reports its own runs
+# (ig-comments:<account>); a failure here never hides the DM result above.
+if [ "${CAPTURE_COMMENTS:-1}" != "0" ] && [ -f capture-comments.spec.ts ]; then
+  if [ -z "${DISPLAY:-}" ] && command -v xvfb-run >/dev/null 2>&1; then
+    xvfb-run -a npx playwright test capture-comments.spec.ts --config playwright.config.ts || echo "capture-replies: comment capture failed (see ig-comments runs in comms:coverage)" >&2
+  else
+    npx playwright test capture-comments.spec.ts --config playwright.config.ts || echo "capture-replies: comment capture failed (see ig-comments runs in comms:coverage)" >&2
+  fi
+fi
 exit $RC
