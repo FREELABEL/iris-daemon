@@ -179,3 +179,45 @@ test('the bridge listing consults the live hold before the transcript', () => {
   const BRIDGE = fs.readFileSync(path.join(__dirname, '..', 'index.js'), 'utf8')
   assert.match(BRIDGE, /const waiting = waitingFromHold\(HOLD_DEPS, sessionId\) \|\| waitingFromChunk\(tail\)/)
 })
+
+// #196723 — a Claude Code PERMISSION prompt held by the iris CLI hook (PermissionRequest, away mode).
+// The hold is written by iris-opencode-src platform-hive-answer.ts: one CLOSED question, two options.
+// Only an exact option travels to the hook; "maybe" is refused here, so the hook never has to guess.
+const PERM_ID = 'perm_0123456789abcdef01234567'
+const PERM_Q = {
+  question: 'Allow Bash: touch /tmp/p1-abc?',
+  header: 'Permission',
+  custom: false,
+  options: [{ label: 'Allow once', description: 'run it this once' }, { label: 'Reject', description: 'the agent is told no and carries on' }]
+}
+const PERM_HOLD = { tool_use_id: PERM_ID, kind: 'permission', pid: 4242, until: '2026-10-08T09:40:00Z', asked_at: '2026-10-08T09:13:00Z', questions: [PERM_Q] }
+
+test('permission hold: shown as needs_you, closed, and "Allow once" / "2" reach the hook', () => {
+  const { waitingFromHold } = require('../lib/session-answer')
+  const { sessionActivity } = require('../daemon/session-status')
+  const w = waitingFromHold(deps(home({ transcript: NOT_YET, holding: PERM_HOLD })), SID)
+  assert.strictEqual(w.questions[0].custom, false)
+  assert.strictEqual(sessionActivity({ updated_at: null, waiting: w }, NOW).status, 'needs_you')
+  for (const [given, label] of [['allow once', 'Allow once'], ['2', 'Reject']]) {
+    const h = home({ transcript: NOT_YET, holding: PERM_HOLD })
+    const out = deliverAnswer(deps(h), SID, [given])
+    assert.strictEqual(out.status, 200)
+    assert.strictEqual(out.body.delivered, 'hook')
+    assert.deepStrictEqual(JSON.parse(fs.readFileSync(answerFile(h), 'utf8')), { tool_use_id: PERM_ID, answers: { [PERM_Q.question]: label } })
+  }
+})
+
+test('permission hold: free text is refused with 422 and nothing is written (P4)', () => {
+  for (const bad of ['maybe', 'yes', 'Always allow', '3']) {
+    const h = home({ transcript: NOT_YET, holding: PERM_HOLD })
+    const out = deliverAnswer(deps(h), SID, [bad])
+    assert.strictEqual(out.status, 422, bad)
+    assert.strictEqual(fs.existsSync(answerFile(h)), false, bad)
+  }
+})
+
+test('an open question still takes free text, and its shape carries no custom key', () => {
+  const { cleanQuestions } = require('../lib/session-waiting')
+  assert.strictEqual('custom' in cleanQuestions({ questions: [Q] })[0], false)
+  assert.deepStrictEqual(resolveAnswers({ questions: [Q] }, ['Green']).answers, { 'Which color?': 'Green' })
+})
