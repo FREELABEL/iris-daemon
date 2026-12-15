@@ -20,6 +20,7 @@ const fs = require('fs')
 const { spawn } = require('child_process')
 const sessions = require('./browser-sessions')
 const { callExtension } = require('./browser-groups-cdp')
+const watch = require('./browser-watch')
 
 function abCommand (plan) {
   if (plan.ab_bin) return { cmd: plan.ab_bin, pre: [] }
@@ -31,7 +32,7 @@ function ab (plan, args, { stream = false } = {}) {
   const { cmd, pre } = abCommand(plan)
   const argv = pre.concat(sessions.sessionFlags(plan)).concat(args)
   return new Promise((resolve) => {
-    const child = spawn(cmd, argv, { stdio: ['ignore', 'pipe', 'pipe'], shell: process.platform === 'win32', env: process.env })
+    const child = spawn(cmd, argv, { stdio: ['ignore', 'pipe', 'pipe'], shell: process.platform === 'win32' && !plan.ab_bin, env: process.env })
     let out = ''
     let err = ''
     child.stdout.on('data', d => { out += d; if (stream) process.stdout.write(d) })
@@ -113,7 +114,10 @@ function segments (lines) {
 async function runSteps (plan, deps) {
   for (const seg of segments(plan.lines)) {
     if (seg.kind === 'batch') {
-      const r = await deps.ab(plan, ['batch'].concat(plan.bail === false ? [] : ['--bail']).concat(seg.lines), { stream: true })
+      // #196736: in a watched session every hover and click is announced to the IRIS cursor first.
+      const r = plan.watch
+        ? { code: await watch.runLines(plan, seg.lines, { ab: deps.ab, sleep: deps.sleep || ((ms) => new Promise(resolve => setTimeout(resolve, ms))) }) }
+        : await deps.ab(plan, ['batch'].concat(plan.bail === false ? [] : ['--bail']).concat(seg.lines), { stream: true })
       if (r.code !== 0 && plan.bail !== false) return r.code
       continue
     }

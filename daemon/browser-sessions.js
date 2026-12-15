@@ -129,7 +129,7 @@ function stageExtension (dir, token, { src = EXTENSION_SRC } = {}) {
  *
  * `lines` are the agent-browser lines the lane already built (sign-in seeding included).
  */
-function prepare (task, lines, { home = os.homedir(), now = Date.now(), version = 'latest', bail = true, extensionSrc = EXTENSION_SRC, randomHex = (n) => crypto.randomBytes(n).toString('hex') } = {}) {
+function prepare (task, lines, { home = os.homedir(), now = Date.now(), version = 'latest', bail = true, extensionSrc = EXTENSION_SRC, randomHex = (n) => crypto.randomBytes(n).toString('hex'), watchOpts = {} } = {}) {
   const hb = (task && task.config && task.config.hive_browser) || {}
   const s = hb.session || {}
   const op = String(s.op || '')
@@ -148,7 +148,23 @@ function prepare (task, lines, { home = os.homedir(), now = Date.now(), version 
     const dir = sessionDir(id, home)
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
     const token = randomHex(32)
-    const ext = stageExtension(dir, token, { src: extensionSrc })
+    // #196736: `session start --watch` — a visible browser with the IRIS group, banner and cursor.
+    // Decided once, at start: the session's browser is launched headed or it is not.
+    let watchPlan = null
+    if (hb.watch === true) {
+      const watch = require('./browser-watch')
+      try {
+        watchPlan = watch.prepare([], {
+          home,
+          ...watchOpts,
+          stage: (_d) => watch.stageWatchExtension(path.join(dir, 'extension'), { src: extensionSrc, token })
+        })
+      } catch (e) {
+        fs.rmSync(dir, { recursive: true, force: true })
+        throw e
+      }
+    }
+    const ext = watchPlan ? watchPlan.extension_dir : stageExtension(dir, token, { src: extensionSrc })
     entry = {
       id,
       name: agentSessionName(id),
@@ -158,7 +174,8 @@ function prepare (task, lines, { home = os.homedir(), now = Date.now(), version 
       idle_min: idleMin(s.idle_min),
       site: hb.site || null,
       extension_dir: ext,
-      token
+      token,
+      ...(watchPlan ? { watch: true, executable_path: watchPlan.executable_path, ab_bin: watchPlan.ab_bin } : {})
     }
     reg.sessions[id] = entry
     save(reg, home)
@@ -185,7 +202,8 @@ function prepare (task, lines, { home = os.homedir(), now = Date.now(), version 
     bail,
     idle_timeout_ms: (entry.idle_min + 5) * 60_000,
     lines: op === 'end' ? [] : (op === 'start' && !lines.length ? ['tab list'] : lines),
-    home
+    home,
+    ...(entry.watch ? { watch: true, executable_path: entry.executable_path, ab_bin: entry.ab_bin || null, glide_ms: require('./browser-watch').GLIDE_MS } : {})
   }
   return { plan, entry }
 }
@@ -274,7 +292,13 @@ function report ({ home = os.homedir(), now = Date.now() } = {}) {
 
 /** The agent-browser argv (after `npx -y agent-browser@<v>`) every call in a session starts with. */
 function sessionFlags (plan) {
-  return ['--session', plan.session_name, '--extension', plan.extension_dir, '--idle-timeout', String(plan.idle_timeout_ms)]
+  const flags = ['--session', plan.session_name, '--extension', plan.extension_dir, '--idle-timeout', String(plan.idle_timeout_ms)]
+  // #196736: a watched session's browser is visible, in a browser that loads the extension.
+  if (plan.watch) {
+    flags.push('--headed')
+    if (plan.executable_path) flags.push('--executable-path', plan.executable_path)
+  }
+  return flags
 }
 
 module.exports = {
