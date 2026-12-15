@@ -27,6 +27,16 @@ const path = require('path')
 const { spawnSync } = require('child_process')
 const F = require('../daemon/fail-first')
 
+
+// A test command run from inside `node --test` inherits NODE_TEST_CONTEXT, and a nested
+// `node --test` then reports to the OUTER runner and exits 0 whatever its tests did. Every base
+// run read as passing, so a guarding test was called TOOTHLESS (#196790). Run it clean.
+function cleanTestEnv () {
+  const env = { ...process.env }
+  delete env.NODE_TEST_CONTEXT
+  return env
+}
+
 function parseArgs (argv) {
   const dash = argv.indexOf('--')
   const own = dash === -1 ? argv : argv.slice(0, dash)
@@ -59,7 +69,7 @@ function defaultBase (cwd) {
 
 /** Run the command in `dir`. Returns the exit code, or null if it could not run or timed out. */
 function run (cmd, dir, timeoutMs) {
-  const r = spawnSync(cmd.join(' '), { cwd: dir, shell: true, stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf-8', timeout: timeoutMs })
+  const r = spawnSync(cmd.join(' '), { cwd: dir, env: cleanTestEnv(), shell: true, stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf-8', timeout: timeoutMs })
   const tail = ((r.stdout || '') + (r.stderr || '')).trim().split('\n').slice(-12).join('\n')
   if (r.error || r.status === null) return { exit: null, tail: tail || String(r.error || 'timed out') }
   return { exit: r.status, tail }

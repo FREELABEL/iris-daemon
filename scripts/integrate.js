@@ -25,6 +25,16 @@ const path = require('path')
 const { spawnSync } = require('child_process')
 const I = require('../daemon/integrate')
 
+
+// A test command run from inside `node --test` inherits NODE_TEST_CONTEXT, and a nested
+// `node --test` then reports to the OUTER runner and exits 0 whatever its tests did. Every base
+// run read as passing, so a guarding test was called TOOTHLESS (#196790). Run it clean.
+function cleanTestEnv () {
+  const env = { ...process.env }
+  delete env.NODE_TEST_CONTEXT
+  return env
+}
+
 function parseArgs (argv) {
   const dash = argv.indexOf('--')
   const own = dash === -1 ? argv : argv.slice(0, dash)
@@ -51,7 +61,7 @@ function git (args, cwd, { allowFail = false } = {}) {
 }
 
 function runTests (cmd, dir, timeoutMs) {
-  const r = spawnSync(cmd.join(' '), { cwd: dir, shell: true, encoding: 'utf-8', timeout: timeoutMs })
+  const r = spawnSync(cmd.join(' '), { cwd: dir, env: cleanTestEnv(), shell: true, encoding: 'utf-8', timeout: timeoutMs })
   const tail = ((r.stdout || '') + (r.stderr || '')).trim().split('\n').slice(-8)
   return { exit: r.error || r.status === null ? null : r.status, tail }
 }
