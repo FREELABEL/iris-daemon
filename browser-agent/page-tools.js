@@ -37,7 +37,11 @@ const CONSEQUENTIAL_NAME = /(checkout|pay|purchase|buy|order|charge|subscribe|do
 
 // Chrome flags that switch WebMCP and its DevTools domain on. Unknown features are ignored by
 // a Chromium that lacks them, so these are safe to pass everywhere.
-const WEBMCP_LAUNCH_ARGS = ['--enable-features=WebMCPTesting,DevToolsWebMCPSupport']
+// Chrome 159 (measured 2026-12-15) no longer exposes document.modelContext under the WebMCPTesting
+// feature alone: without experimental web platform features the page has no modelContext, CDP
+// WebMCP.enable still answers ok, and toolsAdded never fires — so the agent silently fell back to
+// clicking (#196790). Both switches together restore native tools on 149 through 159.
+const WEBMCP_LAUNCH_ARGS = ['--enable-features=WebMCPTesting,DevToolsWebMCPSupport', '--enable-experimental-web-platform-features']
 
 /**
  * One spelling for annotations. Chrome's CDP reports {readOnly, consequential, untrustedContent};
