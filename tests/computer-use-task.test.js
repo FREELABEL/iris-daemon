@@ -10,7 +10,7 @@ const assert = require('node:assert/strict')
 const fs = require('fs')
 const os = require('os')
 const path = require('path')
-const { runComputerUseTask, validate, shapes, splitImages, quietEnv, createDriver } = require('../daemon/computer-use-task')
+const { runComputerUseTask, validate, shapes, splitImages, quietEnv, createDriver, machineScreen, screenDriver, computerUseCapabilities, _resetCapCache } = require('../daemon/computer-use-task')
 
 const ROOT = path.resolve(__dirname, '..')
 const PNG = Buffer.from('fake-png-bytes').toString('base64')
@@ -193,5 +193,66 @@ describe('computer_use: helpers and wiring', () => {
     assert.ok(executor.includes("task.type === 'computer_use'"))
     assert.ok(executor.includes("'computer_use'])"), 'listed in KNOWN_STRUCTURED_TYPES')
     assert.ok(index.includes("require('./computer-use-task').computerUseCapabilities()"))
+  })
+})
+
+// #196094 — a desktop IRIS machine has its own screen (:99) and no Cua Driver. A `host` task drives
+// that screen through the machine's screen tools, where the owner watches it from the phone.
+describe('computer_use: a desktop IRIS machine drives its own screen', () => {
+  const fakeTools = (calls) => Object.fromEntries(
+    ['screenshot', 'click', 'type_text', 'press_key', 'get_screen_size'].map(n => [n, {
+      run: async (a) => { calls.push([n, a]); return n === 'screenshot' ? [{ type: 'image', data: 'cG5n', mimeType: 'image/png' }, { type: 'text', text: 'screen 1440x900' }] : `${n} ok` }
+    }]))
+
+  it('is found only with the image marker, the tools AND a display', () => {
+    const all = () => true
+    assert.equal(machineScreen({ env: { DISPLAY: ':99' }, dir: '/m', exists: all }), '/m/screen-mcp.js')
+    assert.equal(machineScreen({ env: {}, dir: '/m', exists: all }), null, 'no display')
+    assert.equal(machineScreen({ env: { DISPLAY: ':99' }, dir: '/m', exists: p => !p.endsWith('DESKTOP') }), null, 'not the desktop image')
+    assert.equal(machineScreen({ env: { DISPLAY: ':99' }, dir: '/m', exists: p => !p.endsWith('screen-mcp.js') }), null, 'no screen tools')
+  })
+
+  it('a scripted host task runs on the screen tools, and the screenshot stays on the node', async () => {
+    const calls = []
+    const task = { id: 't1', type: 'computer_use', config: { desktop: 'host', steps: [
+      { tool: 'click', args: { x: 10, y: 20 } },
+      { tool: 'type_text', args: { text: 'hello' } },
+      { tool: 'get_desktop_state', args: {} }
+    ] } }
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cu-screen-'))
+    const r = await runComputerUseTask(task, { driver: screenDriver(null, { tools: fakeTools(calls) }), taskDir: dir })
+    assert.equal(r.status, 'completed', r.error)
+    assert.deepEqual(calls.map(c => c[0]), ['click', 'type_text', 'screenshot'])
+    assert.deepEqual(calls[0][1], { x: 10, y: 20 })
+    assert.equal(r.data.screenshots_kept_on_node, 1)
+    assert.ok(!JSON.stringify(r).includes('cG5n'), 'no image bytes in the result')
+  })
+
+  it('a tool the screen does not have fails with the list of what it has', async () => {
+    const drv = screenDriver(null, { tools: fakeTools([]) })
+    await drv.start()
+    await assert.rejects(drv.call('invoke_menu', {}), /not available on this machine's screen[\s\S]*get_desktop_state/)
+  })
+
+  it('createDriver picks the screen for host when there is no cua-driver; never for macos/linux', async () => {
+    const calls = []
+    // Load the screen tools from a stand-in module with the real export shape.
+    const mod = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'cu-mod-')), 'screen-mcp.js')
+    fs.writeFileSync(mod, 'module.exports = { TOOLS: { get_screen_size: { run: async () => "1440x900" } } }')
+    const drv = createDriver('host', {}, { screen: mod, exec: async () => { calls.push('cua-driver'); return '{}' } })
+    await drv.start()
+    assert.deepEqual(await drv.call('get_screen_size', {}), { text: '1440x900' })
+    assert.deepEqual(calls, [], 'cua-driver was not called')
+    const linux = createDriver('linux', {}, { screen: mod, exec: async (cmd) => { calls.push(cmd); return 'cid' } })
+    await linux.start()
+    assert.deepEqual(calls, ['docker'])
+  })
+
+  it('the heartbeat reports desktop_host on a machine with a screen', () => {
+    _resetCapCache()
+    const v = computerUseCapabilities({ probe: () => false, screen: () => '/opt/iris-machine/screen-mcp.js' })
+    _resetCapCache()
+    assert.equal(v.desktop_host, true)
+    assert.equal(v.computer_use, true)
   })
 })

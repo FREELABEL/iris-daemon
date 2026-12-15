@@ -35,7 +35,7 @@ The platform boots `COMPUTE_NODE_IMAGE`; set it to a version tag (`:X.Y.Z`), not
 | `IRIS_API_KEY` | yes | the customer's machine-scoped SDK token: the engine's model calls (provider `iris`) and every `iris` command |
 | `IRIS_USER_ID` | yes | the customer's user id |
 | `IRIS_MACHINE_NAME` | yes | node name, and the phone tunnel name `<name>-phone`. Relay names are first come, first served, so make it unique (e.g. include the lease id). Slugged to `[a-z0-9-]`, 40 chars |
-| `IRIS_STARTER_KIT` | no (default `none`) | `business`, `builder` or `none` |
+| `IRIS_STARTER_KIT` | no (default `none`) | `business`, `builder`, `desktop` or `none` (`desktop` needs the image built with `DESKTOP=1`) |
 | `IRIS_MACHINE_SIZE` | no | `small`, `medium`, `large`. Informational: the provider sets the real limits |
 | `PUSHER_KEY`, `PUSHER_CLUSTER` | no | task dispatch. The daemon also gets these from its first heartbeat |
 | `IRIS_PHONE_ACCESS` | no (default `on`) | `off` to not turn phone access on at first boot |
