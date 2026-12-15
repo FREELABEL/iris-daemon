@@ -114,6 +114,9 @@ async function collectData (task, { workspaceDir, session, browserSession = null
   }
   // #196662 B9: which browser session this ran in (its id — never its token).
   if (browserSession && browserSession.id) data.browser_session = { id: browserSession.id, op: browserSession.op, idle_min: browserSession.idle_min }
+  // #196736: the node ran it in the visible IRIS browser (an older daemon ignores --watch silently,
+  // so the caller can only tell from this).
+  if (task._hiveBrowserWatch) data.watch = { browser: task._hiveBrowserWatch.browser || null }
   const plan = screenshotPlan(task, workspaceDir)
   if (!plan) return data
   if (phi) { data.screenshot = { error: 'kept on the machine: this job is inside a patient-data boundary' }; return data }

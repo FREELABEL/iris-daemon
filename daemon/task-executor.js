@@ -2981,6 +2981,7 @@ class TaskExecutor {
               return
             }
             task._browserSession = { id: prepared.plan.id, op: prepared.plan.op, idle_min: prepared.entry.idle_min }
+            if (prepared.plan.watch) task._hiveBrowserWatch = { browser: prepared.plan.executable_path ? path.basename(prepared.plan.executable_path) : null }
             const planFile = path.join(workspace.dir, 'browser-session-plan.json')
             fs.writeFileSync(planFile, JSON.stringify(prepared.plan), { mode: 0o600 })
             console.log(`[executor] browser_agent: session ${prepared.plan.id} ${prepared.plan.op}, ${prepared.plan.lines.length} line(s) via agent-browser@${version}`)
@@ -2995,6 +2996,27 @@ class TaskExecutor {
             return
           }
 
+          // #196736: `iris hive browser … --watch` — the same lines in a VISIBLE browser with the IRIS
+          // tab group, banner and cursor, the cursor announced before every hover and click. Without
+          // --watch nothing below changes: the headless `npx agent-browser batch` path is untouched.
+          if (task.config.hive_browser && task.config.hive_browser.watch === true) {
+            const browserWatch = require('./browser-watch')
+            let plan
+            try {
+              plan = browserWatch.prepare(batch, { version, bail: bail.length > 0 })
+            } catch (e) {
+              reject(e)
+              return
+            }
+            const planFile = path.join(workspace.dir, 'browser-watch-plan.json')
+            fs.writeFileSync(planFile, JSON.stringify(plan), { mode: 0o600 })
+            task._hiveBrowserWatch = { browser: plan.browser_source }
+            console.log(`[executor] browser_agent: --watch, ${batch.length} command(s), headed in ${plan.browser_source} browser via ${plan.ab_bin || `npx agent-browser@${version}`}`)
+            cmd = process.execPath
+            args = [browserWatch.RUNNER, planFile]
+            workspace.projectDir = workspace.dir
+            break
+          }
           console.log(`[executor] browser_agent: ${batch.length} command(s) via agent-browser@${version}`)
 
           cmd = 'npx'
