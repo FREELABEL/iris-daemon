@@ -30,65 +30,11 @@ function scriptContaining (anchor) {
 }
 
 describe('AppleScript error handling (bug #177253)', () => {
-  describe('/api/mail/search', () => {
-    const script = scriptContaining('messages of inbox whose sender contains')
-
-    it('the outer fetch try propagates instead of falling through to an empty result', () => {
-      // Inner per-field tries (theDate / theSender / theSubject / theBody) are
-      // deliberately tolerant — they set defaults and must NOT fail the request.
-      // The one that matters is the outer try around the message fetch: everything
-      // between the fetch and `return output` must be able to report a failure.
-      const fetchIdx = script.indexOf('messages of inbox whose sender contains')
-      const returnIdx = script.indexOf('return output')
-      assert.ok(fetchIdx !== -1 && returnIdx > fetchIdx, 'could not locate the fetch → return span')
-
-      const span = script.slice(fetchIdx, returnIdx)
-      // Match the outer handler's exact signature. A bare /on error/ would also match
-      // the unrelated `on error saveErr` in the attachment-save block and pass even
-      // with the bug fully re-introduced (confirmed by mutation testing).
-      assert.match(
-        span,
-        /on error errMsg number errNum/,
-        'the outer fetch try has no `on error errMsg number errNum` — a failure will be laundered into "No emails found"'
-      )
-    })
-
-    it('surfaces failures via the IRIS_MAIL_ERROR sentinel, not an empty string', () => {
-      assert.match(script, /on error errMsg number errNum/)
-      assert.match(script, /---IRIS_MAIL_ERROR---/)
-    })
-
-    it('the JS side throws on the sentinel instead of parsing it as rows', () => {
-      assert.match(SRC, /includes\('---IRIS_MAIL_ERROR---'\)/)
-      assert.match(SRC, /throw new Error\([^)]*Mail\.app is not running/)
-    })
-
-    it('special-cases -609 (Mail.app not running) with an actionable message', () => {
-      assert.match(SRC, /-609/)
-    })
-  })
-
-  describe('/api/calendar/events', () => {
-    const script = scriptContaining('every event of cal whose start date')
-
-    it('the per-calendar try has an on-error handler', () => {
-      assert.match(
-        script,
-        /on error errMsg number errNum/,
-        'a bare `end try` here silently drops one calendar while others still return events'
-      )
-    })
-
-    it('emits a marker row for a failed calendar rather than skipping it', () => {
-      assert.match(script, /---IRIS_CAL_ERROR---/)
-    })
-
-    it('partitions marker rows out of events and reports them as partial', () => {
-      assert.match(SRC, /startsWith\('---IRIS_CAL_ERROR---'\)/)
-      assert.match(SRC, /failed_calendars/)
-      assert.match(SRC, /partial: true/)
-    })
-  })
+  // RETIRED (#196790): /api/mail/search and /api/calendar/events no longer run AppleScript.
+  // Calendar reads the Calendar store directly since a3ca51d (#178745, 4m37s -> 0.3s) and mail
+  // reads Mail's Envelope Index since 1b555bc, so the scripts these checks bounded are gone and
+  // every check failed on "anchor not found". The failure-surfacing they guarded now lives in
+  // those drivers' own error paths (logDriverError). What still runs AppleScript is checked below.
 
   describe('app preflight', () => {
     it('ensureAppRunning polls rather than sleeping a fixed interval', () => {

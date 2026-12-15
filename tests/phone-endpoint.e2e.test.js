@@ -172,6 +172,7 @@ test('hp1 vector from fl-iris-api (PHP) verifies in the daemon (JS), and the JS 
   const vector = 'hp1.01a1801e-8eb0-7191-bf97-32dbb3c50f93.1795843200.00112233445566778899aabb.badf240003681ecc89e1f81eba9457d8bd201f653fe4710191cdf42b3852fb37'
   const node = '01a1801e-8eb0-7191-bf97-32dbb3c50f93'
   const at = 1795800000 * 1000
-  assert.deepStrictEqual(verifyToken(vector, { key: 'vector-key-194511', nodeId: node, now: at }), { ok: true, exp: 1795843200 })
+  // hp2 (#194804) added the viewer; an hp1 pass is the owner, so it reports none.
+  assert.deepStrictEqual(verifyToken(vector, { key: 'vector-key-194511', nodeId: node, now: at }), { ok: true, exp: 1795843200, viewer: null, who: null })
   assert.strictEqual(signToken({ key: 'vector-key-194511', nodeId: node, ttlS: 43200, now: at, nonce: '00112233445566778899aabb' }), vector)
 })

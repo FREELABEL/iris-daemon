@@ -42,7 +42,7 @@ mainpid() { cat "$S/$scope.mainpid" 2>/dev/null; }
 do_start() {
   [ -f "$S/$scope.start-fails" ] && exit 1
   alive "$(mainpid)" && return 0
-  setsid /bin/sleep 300 >/dev/null 2>&1 < /dev/null &
+  $(command -v setsid || echo nohup) /bin/sleep 300 >/dev/null 2>&1 < /dev/null &
   p=$!
   echo "$p" >> "$S/spawned"; echo "$p" > "$S/$scope.mainpid"
   # Like the real daemon, it binds :3200 only if nobody else holds it.
@@ -169,7 +169,7 @@ const alive = (pid) => { try { process.kill(Number(pid), 0); return true } catch
 
 /** An unsupervised daemon already holding :3200 — a real process, so `kill` really kills it. */
 function orphan () {
-  const r = spawnSync('/bin/bash', ['-c', 'setsid /bin/sleep 300 >/dev/null 2>&1 < /dev/null & echo $!'], { encoding: 'utf8' })
+  const r = spawnSync('/bin/bash', ['-c', '$(command -v setsid || echo nohup) /bin/sleep 300 >/dev/null 2>&1 < /dev/null & echo $!'], { encoding: 'utf8' })
   const pid = r.stdout.trim()
   touch('port_holder', pid)
   fs.appendFileSync(path.join(state, 'orphans'), pid + '\n')

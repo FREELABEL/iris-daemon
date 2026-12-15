@@ -52,7 +52,10 @@ const playwrightHere = (() => {
 })()
 
 describe('scrape-leads.sh engine: neither engine installed', () => {
-  it('is exit 2 (not "no leads") and names how to install either engine', async () => {
+  // scrape-leads.sh prepends /opt/homebrew/bin and /usr/local/bin on purpose, so a machine with
+  // uv or browser-use installed there cannot be made to look engine-less (#196790).
+  const engineOnFixedPath = ['/opt/homebrew/bin', '/usr/local/bin'].some(d => ['uvx', 'browser-use'].some(b => fs.existsSync(path.join(d, b))))
+  it('is exit 2 (not "no leads") and names how to install either engine', { skip: engineOnFixedPath && 'uvx/browser-use on a fixed PATH dir the script always adds' }, async () => {
     const { home, script } = isolatedCopy()
     const { code, data } = await run(script, ['https://example.test/', '--no-follow'],
       { PATH: barePath(), HOME: home, TMPDIR: os.tmpdir() })

@@ -1,4 +1,6 @@
 'use strict'
+// macOS has no /bin/false (#196790)
+const FALSE_BIN = require('node:fs').existsSync('/bin/false') ? '/bin/false' : '/usr/bin/false'
 const test = require('node:test')
 const assert = require('node:assert')
 const { pickBackend, commandFor, parseOutput, searchDisk } = require('../daemon/disk-search')
@@ -58,7 +60,7 @@ test('a line-based backend is stopped as soon as it has enough paths, not at the
 })
 
 test('a backend that exits non-zero with no output means "no matches", not a failure', async () => {
-  const r = await searchDisk('zzz', { backend: { name: 'scan', bin: '/bin/false', wholeDisk: false } })
+  const r = await searchDisk('zzz', { backend: { name: 'scan', bin: FALSE_BIN, wholeDisk: false } })
   assert.deepStrictEqual(r.rows, [])
   assert.strictEqual(r.note, undefined)
 })
