@@ -335,6 +335,8 @@ test('desktop: packages only in the desktop image, and the screen is never serve
   assert.match(sh, /Xvfb[^\n]*-nolisten tcp/, 'the X server takes no TCP clients')
   const sup = fs.readFileSync(path.join(__dirname, '../rootfs/supervisor.sh'), 'utf-8')
   assert.match(sup, /if \[ -f "\$M\/DESKTOP" \][\s\S]*desktop\.sh[\s\S]*export DISPLAY=:99[\s\S]*run_engine &/, 'the screen starts before the engine, which gets the display')
+  // The daemon's browser lanes draw on the screen too (headed, system Chromium), on the desktop image only.
+  assert.match(sup, /if \[ -f "\$M\/DESKTOP" \]; then[^\n]*\n(?:(?!^fi$)[\s\S])*export AGENT_BROWSER_HEADED=1 AGENT_BROWSER_EXECUTABLE_PATH=\/usr\/bin\/chromium IRIS_FORCE_HEADED=1(?:(?!^fi$)[\s\S])*^fi$[\s\S]*run_daemon &/m, 'headed browser lanes are set inside the desktop block, before the daemon starts')
 })
 
 // Found on the first built image: Chromium exited at once ("No usable sandbox!"), and fluxbox opened an

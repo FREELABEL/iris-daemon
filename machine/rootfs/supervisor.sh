@@ -208,6 +208,10 @@ trap 'kill 0' TERM INT
 if [ -f "$M/DESKTOP" ]; then
   "${NNP[@]}" "$M/desktop.sh" &
   export DISPLAY=:99
+  # The daemon's own browser lanes draw on that screen too, so the owner watching sees the agent work:
+  # browser_agent (agent-browser) headed, on the system Chromium (its --no-sandbox comes from
+  # /etc/chromium.d, see chromium-flags), and Playwright lanes headed. On the plain image these stay unset.
+  export AGENT_BROWSER_HEADED=1 AGENT_BROWSER_EXECUTABLE_PATH=/usr/bin/chromium IRIS_FORCE_HEADED=1
   log "desktop: screen :99 starting (watch through the phone/relay; nothing listens publicly)"
 fi
 run_engine &

@@ -121,8 +121,13 @@ function parseJson (text) {
  * test injects. Commands are the documented ones (cua.ai/docs/cua-driver quickstart and "Run in a
  * VM or over SSH"): `cua-driver call <tool> '<json>'`, `lume clone|run|get --format json|stop`.
  */
-function createDriver (desktop, config = {}, { exec = run } = {}) {
+function createDriver (desktop, config = {}, { exec = run, screen = machineScreen() } = {}) {
   const callArgs = (tool, args) => ['call', tool, JSON.stringify(args || {})]
+
+  // An IRIS machine built with DESKTOP=1 (#196094) has its own screen (:99) and no Cua Driver. Its
+  // screen tools (machine/rootfs/screen-mcp.js, xdotool + scrot) use the same tool names, so a
+  // `host` task drives that screen, where the owner can watch it. Cua Driver wins where installed.
+  if (desktop === 'host' && screen && !onPath('cua-driver')) return screenDriver(screen)
 
   if (desktop === 'host') {
     return {
@@ -173,6 +178,37 @@ function createDriver (desktop, config = {}, { exec = run } = {}) {
     },
     call: async (tool, args) => parseJson(await exec('docker', ['exec', id, 'cua-driver', ...callArgs(tool, args)])),
     stop: async () => { if (id) await exec('docker', ['rm', '-f', id]).catch(() => {}) }
+  }
+}
+
+/**
+ * The machine's own screen, when this daemon runs on a desktop IRIS machine: the path of its screen
+ * tools, or null. All three must hold — the image marker, the tools, and a display to draw on.
+ */
+function machineScreen ({ env = process.env, dir = '/opt/iris-machine', exists = fs.existsSync } = {}) {
+  const script = path.join(dir, 'screen-mcp.js')
+  return env.DISPLAY && exists(path.join(dir, 'DESKTOP')) && exists(script) ? script : null
+}
+
+// Cua Driver tools the machine's screen tools answer under the same name. get_desktop_state is the
+// Cua way to look at the screen; the machine answers it with a screenshot.
+const SCREEN_SAME = new Set(['click', 'drag', 'scroll', 'move_cursor', 'type_text', 'press_key', 'hotkey',
+  'get_screen_size', 'get_cursor_position', 'list_windows'])
+
+/** Adapter over machine/rootfs/screen-mcp.js (loaded from `script`, or injected `tools` in tests). */
+function screenDriver (script, { tools } = {}) {
+  let T = tools
+  return {
+    start: async () => { if (!T) T = require(script).TOOLS },
+    call: async (tool, args) => {
+      const name = tool === 'get_desktop_state' ? 'screenshot' : tool
+      if (!(SCREEN_SAME.has(tool) || tool === 'get_desktop_state') || !T[name]) {
+        throw new Error(`${tool} is not available on this machine's screen. It has: get_desktop_state, ${[...SCREEN_SAME].join(', ')}`)
+      }
+      const out = await T[name].run(args || {})
+      return typeof out === 'string' ? { text: out } : { content: out }
+    },
+    stop: async () => {}
   }
 }
 
@@ -278,7 +314,8 @@ async function runComputerUseTask (task, { driver, step, upload, isPaused = () =
 /**
  * What this node can run, for heartbeat task_capabilities. Probed, not assumed, and cached — the
  * heartbeat runs every 30s and `docker image inspect` is not free.
- *   desktop_host  — cua-driver on PATH (it drives the logged-in desktop; the daemon must run in it)
+ *   desktop_host  — cua-driver on PATH (it drives the logged-in desktop; the daemon must run in it),
+ *                   or a desktop IRIS machine's own screen (machineScreen)
  *   desktop_macos — Apple Silicon macOS with lume on PATH and the prepared base VM present
  *   desktop_linux — docker with our cua desktop image present locally
  */
@@ -287,11 +324,11 @@ function onPath (bin) {
   const dirs = ['/opt/homebrew/bin', '/usr/local/bin', path.join(os.homedir(), '.local', 'bin'), ...String(process.env.PATH || '').split(path.delimiter)]
   return dirs.some(d => d && fs.existsSync(path.join(d, bin)))
 }
-function computerUseCapabilities ({ probe = probeSync } = {}) {
+function computerUseCapabilities ({ probe = probeSync, screen = machineScreen } = {}) {
   if (_cap && Date.now() - _cap.at < 5 * 60 * 1000) return _cap.value
   const value = { computer_use: false, desktop_host: false, desktop_macos: false, desktop_linux: false }
   try {
-    value.desktop_host = onPath('cua-driver')
+    value.desktop_host = onPath('cua-driver') || !!screen()
     value.desktop_macos = process.platform === 'darwin' && process.arch === 'arm64' && onPath('lume') &&
       probe('lume', ['get', process.env.IRIS_CUA_LUME_BASE || 'iris-cua-base', '--format', 'json'])
     value.desktop_linux = onPath('docker') && probe('docker', ['image', 'inspect', process.env.IRIS_CUA_LINUX_IMAGE || 'iris/cua-desktop-linux:local'])
@@ -305,4 +342,4 @@ function probeSync (cmd, args) {
 }
 function _resetCapCache () { _cap = null }
 
-module.exports = { runComputerUseTask, createDriver, validate, shapes, splitImages, quietEnv, computerUseCapabilities, _resetCapCache, TOOLS, DESKTOPS }
+module.exports = { runComputerUseTask, createDriver, machineScreen, screenDriver, validate, shapes, splitImages, quietEnv, computerUseCapabilities, _resetCapCache, TOOLS, DESKTOPS }
