@@ -185,6 +185,19 @@ describe('computer verbs: apps and focus on a desktop machine\'s screen', () => 
     assert.equal(state.windows.length, 2)
   })
 
+  it('a second click on the same spot steps the pointer away first (mousemove --sync would hang)', async () => {
+    const calls = []
+    const x = async (cmd, args) => { calls.push(args.join(' ')); return args[0] === 'getmouselocation' ? 'X=600\nY=330\nSCREEN=0\nWINDOW=1\n' : '' }
+    const tools = { click: { run: async () => { calls.push('CLICK'); return 'clicked' } } }
+    const drv = screenDriver(null, { tools, x })
+    await drv.start()
+    await drv.call('click', { x: 600, y: 330 })
+    assert.deepEqual(calls, ['getmouselocation --shell', 'mousemove 599 330', 'CLICK'])
+    calls.length = 0
+    await drv.call('click', { x: 10, y: 10 })
+    assert.deepEqual(calls, ['getmouselocation --shell', 'CLICK'])
+  })
+
   it('focus_window is an allowed step (the server mirrors the list)', () => {
     assert.doesNotThrow(() => validate({ desktop: 'host', steps: [{ tool: 'focus_window', args: { app: 'x' } }] }))
   })

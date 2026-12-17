@@ -49,11 +49,20 @@ async function screenSize() {
   return geometry
 }
 
+// `mousemove --sync` waits for the pointer to move, so moving to where it already is hangs (#196910).
+async function unpark(x, y) {
+  try {
+    const v = Object.fromEntries((await run('xdotool', ['getmouselocation', '--shell'])).trim().split('\n').map((l) => l.split('=')))
+    if (v.X === x && v.Y === y) await run('xdotool', ['mousemove', String(Number(x) > 0 ? Number(x) - 1 : Number(x) + 1), y])
+  } catch { /* the action itself reports */ }
+}
+
 async function point(a, xKey = 'x', yKey = 'y') {
   const { width, height } = await screenSize()
   const x = a[xKey], y = a[yKey]
   if (!Number.isInteger(x) || !Number.isInteger(y)) throw new ToolError(`${xKey} and ${yKey} must be whole numbers`)
   if (x < 0 || y < 0 || x >= width || y >= height) throw new ToolError(`(${x}, ${y}) is off the screen, which is ${width}x${height}`)
+  await unpark(String(x), String(y))
   return [String(x), String(y)]
 }
 

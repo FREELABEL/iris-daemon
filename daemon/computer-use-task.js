@@ -277,6 +277,19 @@ async function screenFocus (args = {}, x = xrun) {
 }
 
 /**
+ * The screen tools move with `xdotool mousemove --sync`, which waits for the pointer to MOVE — so a
+ * second click on the same spot hung until xdotool gave up and the step failed (found on a rented
+ * machine, #196910). When the pointer is already there, step it one pixel away first.
+ */
+async function unpark (px, py, x = xrun) {
+  if (!Number.isInteger(px) || !Number.isInteger(py)) return
+  try {
+    const v = Object.fromEntries((await x('xdotool', ['getmouselocation', '--shell'])).trim().split('\n').map(l => l.split('=')))
+    if (Number(v.X) === px && Number(v.Y) === py) await x('xdotool', ['mousemove', String(px > 0 ? px - 1 : px + 1), String(py)])
+  } catch { /* the click itself will say what is wrong */ }
+}
+
+/**
  * Adapter over machine/rootfs/screen-mcp.js (loaded from `script`, or injected `tools` in tests).
  * `overlay` (screen-overlay.js) draws the pill and the IRIS cursor; the task loop drives it.
  */
@@ -293,6 +306,8 @@ function screenDriver (script, { tools, x = xrun, overlay } = {}) {
         const shot = await T.screenshot.run({})
         return { content: Array.isArray(shot) ? shot : [{ type: 'text', text: String(shot) }], windows: await screenWindows(x) }
       }
+      if (['click', 'scroll', 'move_cursor'].includes(tool) && args) await unpark(args.x, args.y, x)
+      if (tool === 'drag' && args) await unpark(args.from_x, args.from_y, x)
       if (!SCREEN_SAME.has(tool) || !T[tool]) {
         throw new Error(`${tool} is not available on this machine's screen. It has: ${[...SCREEN_OWN, ...SCREEN_SAME].join(', ')}`)
       }

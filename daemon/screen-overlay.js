@@ -29,7 +29,7 @@ const PILL_TEXT = 'IRIS is controlling this computer'
 const PILL_WIDTH = 254 // measured on the desktop image (helvetica bold 15, margins below)
 const PILL_HEIGHT = 33
 const BOTTOM_GAP = 26 // clears fluxbox's toolbar
-const TAG_OFFSET = 14
+const TAG_OFFSET = 8 // the tag's top-left corner sits just off the point, like a cursor's label
 const LIFETIME_S = 3600 // backstop: a mark from a crashed daemon dies on its own
 
 function base (font, margins) {
