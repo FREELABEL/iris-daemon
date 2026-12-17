@@ -73,7 +73,7 @@ const TOOLS = {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'iris-screen-'))
       const file = path.join(dir, 'shot.png')
       try {
-        await run('scrot', ['-o', file])
+        await run('scrot', ['-p', '-o', file]) // -p: the pointer too, so a screenshot shows where IRIS last acted
         const data = fs.readFileSync(file).toString('base64')
         const { width, height } = await screenSize()
         return [{ type: 'image', data, mimeType: 'image/png' }, { type: 'text', text: `screen ${width}x${height}; coordinates are pixels from the top-left` }]

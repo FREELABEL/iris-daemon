@@ -77,3 +77,33 @@ not been checked against a real install:
 - The JSON shape of `cua-driver call` output.
 - Whether `ssh … cua-driver call` reaches the logged-in daemon in the guest. The docs say it does
   for `cua-driver mcp`.
+
+## `iris computer` and the desktop machine's screen (#196910, CU-9)
+
+`iris computer <verb> --on <machine>` (CLI) and the `computer_*` MCP tools send one `computer_use`
+task per verb with `desktop: host`. Three config keys exist for them; all are opt-in and none
+applies to a PHI task:
+
+- `return_results: true` — `data.results[]` carries each step's result (images already stripped;
+  over 20 000 characters of JSON it is cut to `result_truncated`).
+- `inline_screenshots: true` — `data.images[]` carries the screenshots as base64 inside the result
+  (at most 6 MB), so a desktop picture does not have to go to the CDN.
+- `watch: false` — run without the on-screen marks.
+
+`data.computer_verbs: 1` and the heartbeat capability `computer_verbs: true` say a daemon speaks
+these; an older daemon ignores the keys, and the CLI says to update it.
+
+On a desktop IRIS machine (no Cua Driver; the `:99` screen through `screen-mcp.js`):
+
+- `list_apps` groups the visible windows by app (WM_CLASS), Cua Driver's `apps[]` shape.
+- `focus_window {window_id}` or `{app}` raises and focuses a window. Cua Driver has no focus tool
+  (`type_text` and `hotkey` act on the foreground app), so this name is ours; the server allowlist
+  mirrors it.
+- `get_desktop_state` is a screenshot plus the window list. The screen has no accessibility tree,
+  so there are no numbered controls here; coordinates come from the screenshot.
+- **The marks.** While the task runs, a purple (#7c3aed) "IRIS is controlling this computer" pill
+  sits at the bottom centre, and an "IRIS" tag lands beside each point IRIS is about to click,
+  scroll or move to, about 350 ms before it acts. Both are override-redirect `xmessage` windows
+  (`daemon/screen-overlay.js`): no focus taken, no frame, no taskbar entry, killed when the task
+  ends. They are on the screen itself, so the owner watching (`iris hive screen`, the phone) sees
+  them and every screenshot contains them.
