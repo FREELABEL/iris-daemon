@@ -37,10 +37,16 @@ const TOOLS = new Set([
   'list_apps', 'list_windows', 'get_window_state', 'get_desktop_state', 'get_screen_size',
   'get_cursor_position', 'verify_state', 'click', 'drag', 'scroll', 'move_cursor', 'type_text',
   'press_key', 'hotkey', 'invoke_menu', 'set_window_frame', 'clipboard_read', 'clipboard_write',
-  'start_session', 'end_session', 'get_session', 'get_session_state'
+  'start_session', 'end_session', 'get_session', 'get_session_state',
+  // #196910 (CU-9): bring a window to the front. Cua Driver has no focus tool (hotkey and type_text
+  // act on the foreground app), so `iris computer focus` needed one. Mirrored on the server.
+  'focus_window'
 ])
 const DESKTOPS = new Set(['host', 'macos', 'linux'])
 const MAX_STEPS = 200
+const RESULT_CAP = 20000 // chars of JSON per step result sent back
+const INLINE_CAP = 6 * 1024 * 1024 // base64 chars of screenshots inside one result
+const { stepPoint } = require('./screen-overlay')
 const IMAGE_KEY = /^(screenshot|screenshots|image|images|png|image_base64|frame|recording)$/i
 
 /**
@@ -127,7 +133,11 @@ function createDriver (desktop, config = {}, { exec = run, screen = machineScree
   // An IRIS machine built with DESKTOP=1 (#196094) has its own screen (:99) and no Cua Driver. Its
   // screen tools (machine/rootfs/screen-mcp.js, xdotool + scrot) use the same tool names, so a
   // `host` task drives that screen, where the owner can watch it. Cua Driver wins where installed.
-  if (desktop === 'host' && screen && !onPath('cua-driver')) return screenDriver(screen)
+  if (desktop === 'host' && screen && !onPath('cua-driver')) {
+    // The pill and the IRIS cursor (#196910), unless the caller asked for an unmarked run.
+    const overlay = config.watch === false ? undefined : require('./screen-overlay').createOverlay()
+    return screenDriver(screen, { overlay })
+  }
 
   if (desktop === 'host') {
     return {
@@ -191,21 +201,117 @@ function machineScreen ({ env = process.env, dir = '/opt/iris-machine', exists =
 }
 
 // Cua Driver tools the machine's screen tools answer under the same name. get_desktop_state is the
-// Cua way to look at the screen; the machine answers it with a screenshot.
+// Cua way to look at the screen; the machine answers it with a screenshot plus the window list.
 const SCREEN_SAME = new Set(['click', 'drag', 'scroll', 'move_cursor', 'type_text', 'press_key', 'hotkey',
   'get_screen_size', 'get_cursor_position', 'list_windows'])
+// Answered by the daemon itself with xdotool/xprop, so they work on machines whose image predates them.
+const SCREEN_OWN = new Set(['get_desktop_state', 'list_apps', 'focus_window'])
 
-/** Adapter over machine/rootfs/screen-mcp.js (loaded from `script`, or injected `tools` in tests). */
-function screenDriver (script, { tools } = {}) {
+/** xdotool/xprop on the machine's screen, with DISPLAY, PATH and HOME only (never the daemon's keys). */
+function xrun (cmd, args) {
+  const env = { DISPLAY: process.env.DISPLAY || ':99', PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin', HOME: process.env.HOME || '/tmp' }
+  return new Promise((resolve, reject) => {
+    execFile(cmd, args, { env, timeout: 10000, maxBuffer: 1 << 20 }, (err, out, errOut) => {
+      if (err) return reject(new Error(`${cmd} failed: ${String(errOut || err.message).trim().slice(0, 300)}`))
+      resolve(String(out))
+    })
+  })
+}
+
+/**
+ * The visible windows with what an agent needs to act on them: id, title, app (WM_CLASS), pid and
+ * bounds. Shared by list_apps and focus_window. `x` is injected in tests.
+ */
+async function screenWindows (x = xrun) {
+  let ids = []
+  try { ids = (await x('xdotool', ['search', '--onlyvisible', '--name', '.'])).trim().split('\n').filter(Boolean) } catch { ids = [] }
+  let active = null
+  try { active = (await x('xdotool', ['getactivewindow'])).trim() } catch {}
+  const rows = []
+  for (const id of ids.slice(0, 60)) {
+    try {
+      const title = (await x('xdotool', ['getwindowname', id])).trim()
+      if (!title) continue
+      const g = Object.fromEntries((await x('xdotool', ['getwindowgeometry', '--shell', id])).trim().split('\n').map(l => l.split('=')))
+      let app = ''
+      try { app = ((await x('xprop', ['-id', id, 'WM_CLASS'])).match(/"([^"]*)"\s*$/) || [])[1] || '' } catch {}
+      let pid = null
+      try { pid = Number((await x('xdotool', ['getwindowpid', id])).trim()) || null } catch {}
+      // Fluxbox's own toolbar/slit windows are not apps.
+      if (/^fluxbox$/i.test(app)) continue
+      rows.push({ window_id: Number(id), title, app, pid, active: id === active,
+        bounds: { x: Number(g.X), y: Number(g.Y), width: Number(g.WIDTH), height: Number(g.HEIGHT) } })
+    } catch { /* the window closed while we looked */ }
+  }
+  return rows
+}
+
+/** list_apps on the machine's screen: windows grouped by app, the Cua Driver output shape (apps[]). */
+async function screenApps (x = xrun) {
+  const apps = new Map()
+  for (const w of await screenWindows(x)) {
+    const name = w.app || w.title
+    const a = apps.get(name) || { name, pid: w.pid, running: true, active: false, windows: [] }
+    a.active = a.active || w.active
+    a.windows.push({ window_id: w.window_id, title: w.title })
+    apps.set(name, a)
+  }
+  return { apps: [...apps.values()] }
+}
+
+/** focus_window {window_id} or {app}: raise and focus it. `app` matches the app name, then a title. */
+async function screenFocus (args = {}, x = xrun) {
+  const wins = await screenWindows(x)
+  let w = null
+  if (Number.isInteger(args.window_id)) w = wins.find(v => v.window_id === args.window_id)
+  else if (typeof args.app === 'string' && args.app.trim()) {
+    const q = args.app.trim().toLowerCase()
+    w = wins.find(v => v.app.toLowerCase() === q) || wins.find(v => v.app.toLowerCase().includes(q)) || wins.find(v => v.title.toLowerCase().includes(q))
+  } else throw new Error('focus_window needs window_id (a number from list_apps) or app (a name)')
+  if (!w) throw new Error(`no visible window matches ${JSON.stringify(args.window_id ?? args.app)}. See list_apps`)
+  try { await x('xdotool', ['windowactivate', '--sync', String(w.window_id)]) } catch {
+    await x('xdotool', ['windowraise', String(w.window_id)])
+    await x('xdotool', ['windowfocus', '--sync', String(w.window_id)])
+  }
+  return { focused: { window_id: w.window_id, app: w.app, title: w.title } }
+}
+
+/**
+ * The screen tools move with `xdotool mousemove --sync`, which waits for the pointer to MOVE — so a
+ * second click on the same spot hung until xdotool gave up and the step failed (found on a rented
+ * machine, #196910). When the pointer is already there, step it one pixel away first.
+ */
+async function unpark (px, py, x = xrun) {
+  if (!Number.isInteger(px) || !Number.isInteger(py)) return
+  try {
+    const v = Object.fromEntries((await x('xdotool', ['getmouselocation', '--shell'])).trim().split('\n').map(l => l.split('=')))
+    if (Number(v.X) === px && Number(v.Y) === py) await x('xdotool', ['mousemove', String(px > 0 ? px - 1 : px + 1), String(py)])
+  } catch { /* the click itself will say what is wrong */ }
+}
+
+/**
+ * Adapter over machine/rootfs/screen-mcp.js (loaded from `script`, or injected `tools` in tests).
+ * `overlay` (screen-overlay.js) draws the pill and the IRIS cursor; the task loop drives it.
+ */
+function screenDriver (script, { tools, x = xrun, overlay } = {}) {
   let T = tools
   return {
+    overlay,
     start: async () => { if (!T) T = require(script).TOOLS },
     call: async (tool, args) => {
-      const name = tool === 'get_desktop_state' ? 'screenshot' : tool
-      if (!(SCREEN_SAME.has(tool) || tool === 'get_desktop_state') || !T[name]) {
-        throw new Error(`${tool} is not available on this machine's screen. It has: get_desktop_state, ${[...SCREEN_SAME].join(', ')}`)
+      if (tool === 'list_apps') return screenApps(x)
+      if (tool === 'focus_window') return screenFocus(args || {}, x)
+      if (tool === 'get_desktop_state') {
+        if (!T.screenshot) throw new Error('this machine cannot take a screenshot')
+        const shot = await T.screenshot.run({})
+        return { content: Array.isArray(shot) ? shot : [{ type: 'text', text: String(shot) }], windows: await screenWindows(x) }
       }
-      const out = await T[name].run(args || {})
+      if (['click', 'scroll', 'move_cursor'].includes(tool) && args) await unpark(args.x, args.y, x)
+      if (tool === 'drag' && args) await unpark(args.from_x, args.from_y, x)
+      if (!SCREEN_SAME.has(tool) || !T[tool]) {
+        throw new Error(`${tool} is not available on this machine's screen. It has: ${[...SCREEN_OWN, ...SCREEN_SAME].join(', ')}`)
+      }
+      const out = await T[tool].run(args || {})
       return typeof out === 'string' ? { text: out } : { content: out }
     },
     stop: async () => {}
@@ -245,14 +351,21 @@ async function runComputerUseTask (task, { driver, step, upload, isPaused = () =
   const log = []
   const images = []
   let stopped = null
+  // The marks on the machine's own screen (#196910): never allowed to stop the task.
+  const ov = drv.overlay || null
+  const mark = async (fn) => { if (ov) { try { await fn(ov) } catch { /* unmarked, not stopped */ } } }
   try {
     try { await drv.start() } catch (e) { return fail(`could not bring up the ${spec.desktop} desktop: ${e.message}`, { desktop: spec.desktop }) }
+    await mark(o => o.start())
 
     for (let i = 0; i < spec.steps.length; i++) {
       const { tool, args = {} } = spec.steps[i]
       if (isPaused()) { stopped = 'this node is paused'; break }
       const go = await ask({ seq: i, phase: 'tool_call', tool, arguments: shapes(args) })
       if (!go.continue) { stopped = go.reason; break }
+
+      const at = stepPoint(tool, args)
+      if (at) await mark(o => o.point(at[0], at[1]))
 
       const t0 = Date.now()
       let ok = true
@@ -265,12 +378,14 @@ async function runComputerUseTask (task, { driver, step, upload, isPaused = () =
       } catch (e) { ok = false; error = e.message }
       const durationMs = Date.now() - t0
       log.push({ seq: i, tool, ok, duration_ms: durationMs, error, result })
+      await mark(o => o.refresh())
 
       const after = await ask({ seq: i, phase: 'tool_result', tool, status: ok ? 'success' : 'error', duration_ms: durationMs, ...(error ? { error: error.slice(0, 500) } : {}) })
       if (!ok) break
       if (!after.continue) { stopped = after.reason; break }
     }
   } finally {
+    await mark(o => o.stop())
     await Promise.resolve().then(() => drv.stop()).catch(() => {})
   }
 
@@ -302,7 +417,33 @@ async function runComputerUseTask (task, { driver, step, upload, isPaused = () =
     stopped_reason: stopped,
     screenshots_kept_on_node: files.length,
     screenshots,
-    local_ref: localLog
+    local_ref: localLog,
+    // #196910: this daemon speaks `iris computer` (results back on request, focus_window, the marks).
+    computer_verbs: 1,
+    marked: Boolean(ov)
+  }
+  // What each step said, for `iris computer` and the MCP tools — asked for, and never for PHI: a
+  // result can quote the screen. Images are already out (kept on the node, or inline below).
+  const cfg = task.config || {}
+  if (!phi && cfg.return_results === true) {
+    data.results = log.map(({ seq, tool, ok, error, result }) => {
+      let text = null
+      try { text = result === undefined ? null : JSON.stringify(result) } catch { text = null }
+      return { seq, tool, ok, error, result: text && text.length > RESULT_CAP ? null : (result ?? null), ...(text && text.length > RESULT_CAP ? { result_truncated: text.slice(0, RESULT_CAP) } : {}) }
+    })
+  }
+  // Screenshots inside the result instead of on the CDN (the default for `iris computer`): a
+  // desktop can show anything. Bounded, and never for PHI.
+  if (!phi && cfg.inline_screenshots === true && files.length) {
+    let budget = INLINE_CAP
+    data.images = []
+    for (const f of files) {
+      let b64
+      try { b64 = fs.readFileSync(f).toString('base64') } catch { continue }
+      if (b64.length > budget) { data.images_dropped = (data.images_dropped || 0) + 1; continue }
+      budget -= b64.length
+      data.images.push({ filename: path.basename(f), content_type: 'image/png', base64: b64 })
+    }
   }
   const metadata = { computer_use: true, desktop: spec.desktop, stopped: !!stopped }
 
@@ -326,13 +467,15 @@ function onPath (bin) {
 }
 function computerUseCapabilities ({ probe = probeSync, screen = machineScreen } = {}) {
   if (_cap && Date.now() - _cap.at < 5 * 60 * 1000) return _cap.value
-  const value = { computer_use: false, desktop_host: false, desktop_macos: false, desktop_linux: false }
+  const value = { computer_use: false, desktop_host: false, desktop_macos: false, desktop_linux: false, computer_verbs: false }
   try {
     value.desktop_host = onPath('cua-driver') || !!screen()
     value.desktop_macos = process.platform === 'darwin' && process.arch === 'arm64' && onPath('lume') &&
       probe('lume', ['get', process.env.IRIS_CUA_LUME_BASE || 'iris-cua-base', '--format', 'json'])
     value.desktop_linux = onPath('docker') && probe('docker', ['image', 'inspect', process.env.IRIS_CUA_LINUX_IMAGE || 'iris/cua-desktop-linux:local'])
     value.computer_use = value.desktop_host || value.desktop_macos || value.desktop_linux
+    // #196910: `iris computer` reads this to tell "no screen" from "an IRIS too old for the verbs".
+    if (value.computer_use) value.computer_verbs = true
   } catch { /* any probe failure reports false — "could not tell" must not route work here */ }
   _cap = { at: Date.now(), value }
   return value
@@ -342,4 +485,4 @@ function probeSync (cmd, args) {
 }
 function _resetCapCache () { _cap = null }
 
-module.exports = { runComputerUseTask, createDriver, machineScreen, screenDriver, validate, shapes, splitImages, quietEnv, computerUseCapabilities, _resetCapCache, TOOLS, DESKTOPS }
+module.exports = { runComputerUseTask, createDriver, machineScreen, screenDriver, screenWindows, screenApps, screenFocus, validate, shapes, splitImages, quietEnv, computerUseCapabilities, _resetCapCache, TOOLS, DESKTOPS }
