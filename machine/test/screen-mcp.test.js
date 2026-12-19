@@ -29,7 +29,8 @@ esac
 `
   const scrot = `#!/bin/sh
 printf '%s\\n' "scrot $*" >> "${log}"
-cp "${dir}/png" "$2"
+for a; do last="$a"; done
+cp "${dir}/png" "$last"
 `
   for (const [n, body] of [['xdotool', xdotool], ['scrot', scrot]]) {
     fs.writeFileSync(path.join(dir, n), body); fs.chmodSync(path.join(dir, n), 0o755)
