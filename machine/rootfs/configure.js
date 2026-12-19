@@ -52,6 +52,11 @@ function envLineValue (v) {
   return String(v).replace(/[\r\n]/g, '')
 }
 
+// The machine's own key (#195848). Same prefix the platform mints (MachineKeys::PREFIX).
+function isMachineKey (k) {
+  return typeof k === 'string' && k.startsWith('iris_mk_')
+}
+
 /** Pure: what to write, given the env and what is on disk. Exported for the tests. */
 function plan (env, existing = {}) {
   const prevSdk = existing.sdk || {}
@@ -59,7 +64,12 @@ function plan (env, existing = {}) {
   const prevMachine = existing.machine || {}
   const warnings = []
 
-  const apiKey = env.IRIS_API_KEY || prevSdk.IRIS_API_KEY || ''
+  // A machine key the daemon COLLECTED (iris_mk_…, saved here by lib/machine-key.js) is newer than
+  // anything in the boot env, which keeps the key the machine was created with — revoked the
+  // moment the collected one replaced it. Letting the env win put the revoked key back on every
+  // restart (a resize, a wake, a redeploy) and every chat answered 401 (#197054).
+  const collected = isMachineKey(prevSdk.IRIS_API_KEY) ? prevSdk.IRIS_API_KEY : ''
+  const apiKey = collected || env.IRIS_API_KEY || prevSdk.IRIS_API_KEY || ''
   const userId = String(env.IRIS_USER_ID || prevSdk.IRIS_USER_ID || prevCfg.user_id || '')
   const nodeKey = env.NODE_API_KEY || prevCfg.node_api_key || ''
   const apiUrl = env.IRIS_API_URL || prevCfg.api_url || 'https://freelabel.net'

@@ -23,17 +23,19 @@ function setup ({ answer, sdk = `IRIS_ENV=production\nIRIS_API_KEY=${OLD}\nIRIS_
   fs.mkdirSync(path.dirname(envPath), { recursive: true })
   if (sdk !== null) fs.writeFileSync(envPath, sdk, { mode: 0o600 })
   const restartFile = path.join(home, '.iris', 'machine', 'restart-engine')
+  const keptFile = path.join(home, '.iris', 'machine', 'machine-key')
   const box = { calls: [], answer, logs: [], t: 1_000_000 }
   box.claimer = new MachineKeyClaimer({
     getNodeId: () => 'node-1',
     request: async (p) => { box.calls.push(p); if (typeof box.answer === 'function') return box.answer(); throw box.answer },
     envPath,
     restartFile,
+    keptFile,
     enabled: () => enabled,
     now: () => box.t,
     log: (m) => box.logs.push(m)
   })
-  return { ...box, box, envPath, restartFile }
+  return { ...box, box, envPath, restartFile, keptFile }
 }
 
 test('isMachineKey', () => {
@@ -141,4 +143,34 @@ test('every task result passes the hint, and an invalid_machine_key in it tells 
   assert.strictEqual(seen, 1)
   await c.submitResult('t3', { status: 'completed', output: 'ok' })
   assert.deepStrictEqual(posted[2], { status: 'completed', output: 'ok' })
+})
+
+// ── #197054: a boot step overwrote the collected key; the daemon puts it back ─────────────
+const BOOT = 'iris_' + 'b'.repeat(56)   // the boot-env key the machine was created with, revoked
+
+test('a collected key is kept, and restored at start when a boot step replaced it in sdk/.env', async () => {
+  const s = setup({ answer: () => ({ data: { key: NEW, full: false, abilities: ['machine:models'] } }) })
+  assert.strictEqual((await s.claimer.claim('start')).claimed, true)
+  assert.strictEqual(fs.readFileSync(s.keptFile, 'utf8').trim(), NEW, 'the daemon keeps its own copy')
+  assert.strictEqual(fs.statSync(s.keptFile).mode & 0o777, 0o600)
+
+  // A restart: the image's boot step writes the boot-env key over sdk/.env.
+  writeSdkKey(s.envPath, BOOT)
+  fs.rmSync(s.restartFile, { force: true })
+  const r = s.claimer.restore()
+  assert.strictEqual(r.restored, true)
+  assert.match(fs.readFileSync(s.envPath, 'utf8'), new RegExp(`^IRIS_API_KEY=${NEW}$`, 'm'))
+  assert.ok(fs.existsSync(s.restartFile), 'the engine is asked to restart onto the restored key')
+})
+
+test('restore does nothing when the key is in place, nothing is kept, or this is not an IRIS machine', () => {
+  const s = setup({ answer: httpErr(404, {}) })
+  assert.strictEqual(s.claimer.restore().restored, false, 'nothing kept')
+  fs.mkdirSync(path.dirname(s.keptFile), { recursive: true })
+  fs.writeFileSync(s.keptFile, OLD + '\n', { mode: 0o600 })
+  assert.strictEqual(s.claimer.restore().skipped, 'already in place')
+  fs.writeFileSync(s.keptFile, 'sk_not_a_machine_key_xxxxxxxx\n', { mode: 0o600 })
+  assert.strictEqual(s.claimer.restore().restored, false, 'only a machine key is ever restored')
+  const off = setup({ enabled: false })
+  assert.strictEqual(off.claimer.restore().restored, false)
 })

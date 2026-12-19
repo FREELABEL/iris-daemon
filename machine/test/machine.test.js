@@ -350,3 +350,17 @@ test('desktop: the browser starts under no-new-privileges, and nothing covers th
   const sh = fs.readFileSync(path.join(__dirname, '../rootfs/desktop.sh'), 'utf-8')
   assert.match(sh, /grep -v '\^background'[\s\S]*background: flat[\s\S]*session\.styleFile[\s\S]*keep fluxbox/, 'fluxbox starts on a style with no wallpaper image (an overlay is applied too late on a new X server)')
 })
+
+test('configure: a restart keeps the machine key the daemon collected over the boot-env key (#197054)', () => {
+  // The boot env keeps the key the machine was created with. Once the daemon collects the
+  // machine's own iris_mk_ key and saves it, that env key is revoked; a restart that let the env
+  // win put the revoked key back and every chat answered 401.
+  const collected = 'iris_mk_' + 'c'.repeat(48)
+  const p = plan({ ...ENV, IRIS_API_KEY: 'iris_' + 'o'.repeat(56) }, { sdk: { IRIS_API_KEY: collected, IRIS_USER_ID: '5624' } })
+  assert.strictEqual(p.sdk.IRIS_API_KEY, collected)
+
+  // First boot (nothing collected yet): the env key is used, as before.
+  assert.strictEqual(plan(ENV, {}).sdk.IRIS_API_KEY, SDK_KEY)
+  // A non-machine key on disk is still replaced by the env key, as before.
+  assert.strictEqual(plan(ENV, { sdk: { IRIS_API_KEY: 'sdk_old' } }).sdk.IRIS_API_KEY, SDK_KEY)
+})

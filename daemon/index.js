@@ -586,6 +586,7 @@ class Daemon {
       request: (p) => this.cloud.post(p, {})
     })
     this.cloud.onInvalidMachineKey = () => { this.machineKey.claim('the machine key was refused').catch(() => {}) }
+    try { this.machineKey.restore() } catch { /* never blocks start */ }
     this.machineKey.claim('start').catch(() => {})
     const accessTick = () => this.access.sync().then(() => { if (this.phone) this.phone.dropRemoved() }).catch(() => {})
     accessTick()
