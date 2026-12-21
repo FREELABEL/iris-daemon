@@ -12,6 +12,8 @@ const assert = require('node:assert/strict')
 const fs = require('fs')
 const os = require('os')
 const path = require('path')
+// #196911: never read the dev machine's own ~/.iris/computer-control.json (no file = no rules check).
+process.env.IRIS_COMPUTER_CONTROL_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-none-'))
 const { runComputerUseTask, validate, screenDriver, screenApps, screenFocus, computerUseCapabilities, _resetCapCache } = require('../daemon/computer-use-task')
 const { createOverlay, pillArgs, cursorArgs, stepPoint, PILL_TEXT, PURPLE } = require('../daemon/screen-overlay')
 
