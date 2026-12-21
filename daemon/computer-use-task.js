@@ -326,8 +326,10 @@ function screenDriver (script, { tools, x = xrun, overlay } = {}) {
  *   upload(files) — artifact upload (never called for PHI)
  *   isPaused()  — the node's own pause (tray / `iris hive pause`)
  *   taskDir     — where images and the full step log stay
+ *   checkRules  — the owner's rules on this machine (computer-control-rules.js, #196911): read on
+ *                 every step, before the kill switch is asked. No rules file → no check.
  */
-async function runComputerUseTask (task, { driver, step, upload, isPaused = () => false, taskDir } = {}) {
+async function runComputerUseTask (task, { driver, step, upload, isPaused = () => false, taskDir, checkRules = require('./computer-control-rules').checkStep } = {}) {
   const started = Date.now()
   const phi = isPhiTask(task)
   const fail = (error, extra = {}) => ({ status: 'failed', error, duration_ms: Date.now() - started, metadata: { computer_use: true, ...extra } })
@@ -351,6 +353,7 @@ async function runComputerUseTask (task, { driver, step, upload, isPaused = () =
   const log = []
   const images = []
   let stopped = null
+  let refused = null
   // The marks on the machine's own screen (#196910): never allowed to stop the task.
   const ov = drv.overlay || null
   const mark = async (fn) => { if (ov) { try { await fn(ov) } catch { /* unmarked, not stopped */ } } }
@@ -361,6 +364,15 @@ async function runComputerUseTask (task, { driver, step, upload, isPaused = () =
     for (let i = 0; i < spec.steps.length; i++) {
       const { tool, args = {} } = spec.steps[i]
       if (isPaused()) { stopped = 'this node is paused'; break }
+      // The owner's rules (#196911). A refusal stops the task with a reason the agent can read; a
+      // caller's `confirmed: true` does not get past it.
+      let gate = null
+      try {
+        gate = await checkRules({ tool, args, config: task.config || {}, listApps: () => drv.call('list_apps', {}) })
+      } catch (e) {
+        gate = { allowed: false, decision: 'refuse', reason: `could not check this computer's rules (${e.message}), so nothing runs`, app: null }
+      }
+      if (gate && !gate.allowed) { stopped = gate.reason; refused = { seq: i, tool, app: gate.app, decision: gate.decision, reason: gate.reason }; break }
       const go = await ask({ seq: i, phase: 'tool_call', tool, arguments: shapes(args) })
       if (!go.continue) { stopped = go.reason; break }
 
@@ -420,7 +432,9 @@ async function runComputerUseTask (task, { driver, step, upload, isPaused = () =
     local_ref: localLog,
     // #196910: this daemon speaks `iris computer` (results back on request, focus_window, the marks).
     computer_verbs: 1,
-    marked: Boolean(ov)
+    marked: Boolean(ov),
+    // #196911: the owner's rules on this computer said no. `decision` is refuse or ask (needs the owner's OK).
+    ...(refused ? { refused_by_owner: refused } : {})
   }
   // What each step said, for `iris computer` and the MCP tools — asked for, and never for PHI: a
   // result can quote the screen. Images are already out (kept on the node, or inline below).
