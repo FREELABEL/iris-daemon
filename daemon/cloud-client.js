@@ -391,7 +391,12 @@ class CloudClient {
     const savedUrl = this.apiUrl
     this.apiUrl = this.primaryUrl
 
-    this._request('POST', '/api/v6/node-agent/heartbeat', {})
+    // The probe IS a heartbeat to the server, so it must say which machine sent it (#198012).
+    // It used to post `{}`: a heartbeat with no machine_fingerprint seconds after one with it is
+    // exactly what NodeIdentityGuard (#193519) reads as a second daemon holding this node's key.
+    // Every probe renewed the 30-minute dispatch hold, so a Mac that slept onto the fallback URL
+    // refused every pinned task until the daemon restarted.
+    this._request('POST', '/api/v6/node-agent/heartbeat', this.identity())
       .then(() => {
         console.log(`[cloud] Primary URL recovered — switching back to: ${this.primaryUrl}`)
         this.usingFallback = false
