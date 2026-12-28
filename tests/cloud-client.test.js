@@ -156,6 +156,23 @@ describe('CloudClient', () => {
       assert.equal(probed, true, 'Should probe on 10th request')
     })
 
+    it('probe heartbeat carries the machine fingerprint (#198012)', async () => {
+      const client = new CloudClient('https://primary.example.com', 'key', 'https://fallback.example.com')
+      client.usingFallback = true
+      client.apiUrl = 'https://fallback.example.com'
+      client._machineFingerprint = 'a'.repeat(64)
+
+      let sent = null
+      client._request = async (method, path, body) => { sent = { method, path, body }; return { ok: true } }
+
+      client._probePrimary()
+      await new Promise(resolve => setTimeout(resolve, 10))
+
+      assert.equal(sent.path, '/api/v6/node-agent/heartbeat')
+      assert.deepEqual(sent.body, { machine_fingerprint: 'a'.repeat(64) },
+        'an unfingerprinted heartbeat is what the server reads as a second daemon on this key')
+    })
+
     it('switches back to primary when probe succeeds', async () => {
       const client = new CloudClient('https://primary.example.com', 'key', 'https://fallback.example.com')
 
