@@ -48,6 +48,7 @@ const { LocalModelReporter, resolveLocalLlmConfig } = require('./local-llm')
 const { InferenceEndpoint } = require('./inference-endpoint')
 const { TunnelKeepAlive } = require('./tunnel-keepalive')
 const { PhoneEndpoint, readSettings: readPhoneSettings } = require('./phone-endpoint')
+const { PhoneDefault } = require('./phone-default')
 const { MeshLlmSupervisor } = require('./mesh-llm-supervisor')
 const { startDeviceProbe, getDeviceReport } = require('./device-capabilities')
 const { IrisA2AExecutor, buildAgentCard } = require('./a2a-executor')
@@ -601,7 +602,14 @@ class Daemon {
         enableHint: 'turn phone access on again (it records the tunnel in ~/.iris/phone.json)',
         log: (m) => console.log(`[phone] ${m}`)
       })
-      const phoneTick = () => { this.phone.tick(); this.phoneTunnel.tick() }
+      // #198027: on by default once this machine is signed in as its owner, unless phone.json exists
+      // (the owner's switch, on or off), remote access is off, or this is a cloud machine (its
+      // supervisor does it). Runs `iris hive phone on` once; see phone-default.js.
+      this.phoneDefault = new PhoneDefault({ getOwnerUserId: () => this._userId, getNodeName: () => this.nodeName })
+      const phoneTick = () => {
+        this.phone.tick(); this.phoneTunnel.tick()
+        try { this.phoneDefault.tick() } catch (e) { console.error(`[phone] default-on check failed: ${e.message}`) }
+      }
       phoneTick()
       this._phoneTimer = setInterval(phoneTick, 15000)
       if (this._phoneTimer.unref) this._phoneTimer.unref()
