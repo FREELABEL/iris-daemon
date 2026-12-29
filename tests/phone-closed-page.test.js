@@ -128,3 +128,36 @@ test('the launcher opens only the installed app, per platform', async () => {
   assert.deepStrictEqual(await launch({ cmd: process.execPath, args: ['-e', ''] }), { ok: true })
   assert.strictEqual((await launch({ cmd: '/nope/nothing', args: [] })).ok, false)
 })
+
+/** Runs the page's own script against scripted answers; returns what the person would see. */
+async function runPage (answers) {
+  const vm = require('node:vm')
+  const { closedPage } = require('../daemon/phone-page')
+  const script = /<script>([\s\S]*)<\/script>/.exec(closedPage({ state: 'starting', name: 'x' }))[1]
+  const els = {}
+  const seen = { reloadedAt: null, polls: 0 }
+  const timers = []
+  const document = { title: '', getElementById: (i) => (els[i] ||= {}) }
+  vm.runInNewContext(script, {
+    document,
+    AbortSignal: { timeout: () => null },
+    location: { reload: () => { seen.reloadedAt = seen.polls } },
+    setTimeout: (f) => timers.push(f),
+    fetch: async () => {
+      const a = answers[seen.polls++]
+      if (a === 'down') throw new Error('connection refused')
+      return typeof a === 'number' ? { status: a } : { status: 200, json: async () => ({ state: a }) }
+    }
+  })
+  while (timers.length && seen.polls < answers.length) { timers.shift()(); await new Promise(setImmediate) }
+  return { ...seen, title: document.title, heading: els.h?.textContent }
+}
+
+test('the page waits out the daemon restart that opening IRIS Desktop causes', async () => {
+  assert.equal((await runPage(['starting', 'running', 'down', 'down', 'running', 'running', 'running'])).reloadedAt, 7)
+  assert.equal((await runPage(['running', 'down', 401, 'running', 'down'])).reloadedAt, null)
+  assert.equal((await runPage([401, 401, 401])).reloadedAt, 3, 'an expired pass still gets its page')
+  const f = await runPage(['failed'])
+  assert.match(f.title, /didn’t start/, 'the tab says what the page says')
+  assert.equal(f.title, `${f.heading} · IRIS`)
+})

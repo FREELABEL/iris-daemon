@@ -43,6 +43,9 @@ const CLOSED = {
   failed: ['IRIS Desktop didn’t start', 'We asked this computer to open it and it hasn’t answered. Someone may need to sign in to the computer first. This page keeps checking.']
 }
 
+/** Good answers in a row, 2 s apart, before the page loads IRIS. */
+const SETTLED = 3
+
 /** The page for "IRIS Desktop is not running here". `state` is one of CLOSED's keys. */
 function closedPage ({ state, name }) {
   const [h, p] = CLOSED[state]
@@ -50,11 +53,14 @@ function closedPage ({ state, name }) {
   const inner = `<div role="status" aria-live="polite"><h1 id="h">${h}</h1><p class="lede" id="p">${p}</p></div>
 <div class="bar" id="bar"${busy ? '' : ' hidden'}><i></i></div>
 <div class="actions"><button class="btn" id="go" type="button"${state === 'closed' || state === 'failed' ? '' : ' hidden'}>Start IRIS Desktop</button>${pickAnother}</div>`
-  // It asks this machine how it is every 2 s and loads IRIS the moment it answers. The header on the
+  // It asks this machine how it is every 2 s and loads IRIS after SETTLED good answers in a row, not
+  // the first: IRIS Desktop restarts this daemon about a second after it opens, and loading then lands
+  // on the browser's own error page (seen on a real Mac, 2026-12-29). Same for a refusal, which a
+  // daemon still starting can give. A missed answer starts the count again. The header on the
   // POST is what proves the page is ours: another site cannot send it (the preflight refuses).
-  const script = `(function(){var W=${JSON.stringify(CLOSED).replace(/</g, '\\u003c')},$=function(i){return document.getElementById(i)},cur=${JSON.stringify(state)};
-function show(s){if(!W[s]||s===cur)return;cur=s;$('h').textContent=W[s][0];$('p').textContent=W[s][1];$('bar').hidden=!(s==='restarting'||s==='starting');$('go').hidden=!(s==='closed'||s==='failed')}
-function poll(){fetch('${STATE}',{cache:'no-store',credentials:'same-origin'}).then(function(r){if(r.status===401||r.status===403){location.reload();return}return r.json().then(function(j){if(j.state==='running')location.reload();else show(j.state)})}).catch(function(){}).then(function(){setTimeout(poll,2000)})}
+  const script = `(function(){var W=${JSON.stringify(CLOSED).replace(/</g, '\\u003c')},$=function(i){return document.getElementById(i)},cur=${JSON.stringify(state)},ok=0;
+function show(s){if(!W[s]||s===cur)return;cur=s;document.title=W[s][0]+' · IRIS';$('h').textContent=W[s][0];$('p').textContent=W[s][1];$('bar').hidden=!(s==='restarting'||s==='starting');$('go').hidden=!(s==='closed'||s==='failed')}
+function poll(){fetch('${STATE}',{cache:'no-store',credentials:'same-origin',signal:AbortSignal.timeout(5000)}).then(function(r){if(r.status===401||r.status===403)return 'running';return r.json().then(function(j){return j.state})}).then(function(s){if(s==='running'){if(++ok>=${SETTLED})return location.reload()}else{ok=0;show(s)}setTimeout(poll,2000)}).catch(function(){ok=0;setTimeout(poll,2000)})}
 $('go').onclick=function(){show('starting');fetch('${START}',{method:'POST',headers:{'x-iris-start':'1'},credentials:'same-origin'}).then(function(r){if(!r.ok)show('failed')}).catch(function(){show('failed')})};
 setTimeout(poll,2000)})()`
   return page(h, name, inner, script)
@@ -66,7 +72,7 @@ const REFUSED = {
   machine_key_changed: ['This computer needs reconnecting', 'Its security key changed. Its owner needs to open IRIS on it once, then you can open it again.', 'Try again', LAUNCHER],
   not_member: ['You don’t have access to this computer', 'Its owner has changed who can open it. Ask them if you need it back.', 'See your computers', `${LAUNCHER}?pick=1`],
   off: ['Browser access is off', 'On that computer, open IRIS, go to Settings, then Hive, and turn on access to this computer.', 'Try again', LAUNCHER],
-  engine_unreachable: ['IRIS isn’t answering', 'The app is open on this computer but didn’t reply. Give it a minute, then try again.', 'Try again', '/']
+  engine_unreachable: ['IRIS isn’t answering', 'The app is open on this computer but didn’t reply. Try again in a minute. If it still doesn’t, quit IRIS on that computer and open it again.', 'Try again', '/']
 }
 
 function refusedPage (kind, name) {
