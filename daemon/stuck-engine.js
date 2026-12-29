@@ -10,8 +10,7 @@
  * so that computer could not be opened from anywhere.
  *
  * So only a LEFTOVER is ever closed: the process Desktop itself recorded, still the installed app's
- * own engine binary, its parent gone, and no IRIS window running. Mac only for now: on Windows the
- * same check has not been tried on a real computer, so there the page says what to do instead.
+ * own engine binary, its parent gone, and no IRIS window running. Mac and Windows.
  */
 
 const http = require('http')
@@ -19,6 +18,7 @@ const path = require('path')
 const os = require('os')
 const { execFile } = require('child_process')
 const { desktopEnginePid } = require('../lib/engine-auth')
+const { windowsFolders } = require('./desktop-launch')
 
 /** Silent this long, over at least this many checks in a row, before an engine counts as stuck. */
 const STUCK_AFTER_MS = 60_000
@@ -71,25 +71,56 @@ class EngineWatch {
   stuck () { return this.gone() && this.now() - this.since >= STUCK_AFTER_MS }
 }
 
-const listMac = () => new Promise((resolve) => {
-  execFile('/bin/ps', ['-axo', 'pid=,ppid=,comm='], { timeout: 5000, maxBuffer: 8 << 20 }, (err, out) => resolve(err ? '' : out))
+const run = (cmd, args, timeout) => new Promise((resolve) => {
+  execFile(cmd, args, { encoding: 'utf8', timeout, maxBuffer: 32 << 20, windowsHide: true }, (err, out) => resolve(err ? '' : out))
 })
 
-/** The pid of a leftover engine safe to close, or null. `list` is `ps -axo pid=,ppid=,comm=`. */
-async function leftoverEngine ({ home = os.homedir(), platform = process.platform, list = listMac, pidOf = desktopEnginePid } = {}) {
-  if (platform !== 'darwin') return null
+// Every process as { pid, ppid, exe, name, started }. An unreadable list is [], so nothing is closed.
+const listMac = async () => String(await run('/bin/ps', ['-axo', 'pid=,ppid=,comm='], 5000)).split('\n')
+  .map((l) => /^\s*(\d+)\s+(\d+)\s+(.+?)\s*$/.exec(l)).filter(Boolean)
+  .map(([, pid, ppid, exe]) => ({ pid: Number(pid), ppid: Number(ppid), exe, name: path.posix.basename(exe) }))
+
+// Started as a plain number: PowerShell 5.1 and 7 write dates differently. A second or more, so
+// DesktopState never makes a page wait on it.
+const WIN_PS = "Get-CimInstance Win32_Process | ForEach-Object { [pscustomobject]@{ p=$_.ProcessId; pp=$_.ParentProcessId; n=$_.Name; e=$_.ExecutablePath; s=$(if ($_.CreationDate) { [string]$_.CreationDate.ToUniversalTime().Ticks } else { '' }) } } | ConvertTo-Json -Compress"
+const listWindows = async () => {
+  let rows
+  try { rows = JSON.parse(await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', WIN_PS], 20_000)) } catch { return [] }
+  return [].concat(rows).filter((r) => r && Number.isSafeInteger(r.p))
+    .map((r) => ({ pid: r.p, ppid: Number(r.pp), exe: r.e || null, name: r.n || '', started: r.s ? BigInt(r.s) : null }))
+}
+
+/** The pid of a leftover engine safe to close, or null. */
+async function leftoverEngine ({ home = os.homedir(), platform = process.platform, env = process.env, list = platform === 'win32' ? listWindows : listMac, pidOf = desktopEnginePid } = {}) {
+  const win = platform === 'win32'
+  if (!win && platform !== 'darwin') return null
   const pid = pidOf(home)
   if (!Number.isSafeInteger(pid) || pid <= 1) return null
-  const rows = String(await list()).split('\n').map((l) => /^\s*(\d+)\s+(\d+)\s+(.+?)\s*$/.exec(l)).filter(Boolean)
-    .map(([, p, pp, comm]) => ({ pid: Number(p), ppid: Number(pp), comm }))
-  const dirs = ['/Applications/IRIS.app', path.posix.join(home, 'Applications', 'IRIS.app')].map((a) => `${a}/Contents/MacOS/`)
+  const rows = await list()
+  // Windows paths and names have no case; a Mac's are compared as they are.
+  const same = win ? (s) => String(s).toLowerCase() : String
+  const dirs = win
+    ? windowsFolders(env).map((d) => d + '\\')
+    : ['/Applications/IRIS.app', path.posix.join(home, 'Applications', 'IRIS.app')].map((d) => `${d}/Contents/MacOS/`)
+  const isOurs = (r, file) => !!r.exe && dirs.some((d) => same(r.exe) === same(d + file))
   const mine = rows.find((r) => r.pid === pid)
-  if (!mine || mine.ppid !== 1 || !dirs.some((d) => mine.comm === d + 'iris-cli')) return null
-  if (rows.some((r) => dirs.some((d) => r.comm === d + 'IRIS'))) return null
+  if (!mine || !isOurs(mine, win ? 'iris-cli.exe' : 'iris-cli')) return null
+  if (win) {
+    // Windows never re-parents: the parent is gone when nothing has its pid, or when what has it
+    // started after this engine did (the number was used again). Unknown start times: leave it alone.
+    const parent = rows.find((r) => r.pid === mine.ppid)
+    if (parent && !(parent.started && mine.started && parent.started > mine.started)) return null
+    // The IRIS command line is iris.exe too, somewhere else. One whose path cannot be read (another
+    // person's, or run as administrator) may be the app, so it counts as the app.
+    if (rows.some((r) => isOurs(r, 'IRIS.exe') || (!r.exe && same(r.name) === 'iris.exe'))) return null
+  } else {
+    if (mine.ppid !== 1) return null
+    if (rows.some((r) => isOurs(r, 'IRIS'))) return null
+  }
   return pid
 }
 
-/** Close it: asked first, forced after `waitMs`. `find` is run again before each signal. True once gone. */
+/** Close it: asked first, forced after `waitMs` (Windows has no asking: the first signal ends it). `find` is run again before each signal. True once gone. */
 async function closeLeftover ({ find = leftoverEngine, kill = process.kill.bind(process), waitMs = 5000, stepMs = 200 } = {}) {
   const pid = await find()
   if (!pid) return false
@@ -108,4 +139,4 @@ async function closeLeftover ({ find = leftoverEngine, kill = process.kill.bind(
   return false
 }
 
-module.exports = { EngineWatch, probe, leftoverEngine, closeLeftover, STUCK_AFTER_MS, STUCK_MISSES, STALE_MS }
+module.exports = { EngineWatch, probe, listMac, listWindows, leftoverEngine, closeLeftover, STUCK_AFTER_MS, STUCK_MISSES, STALE_MS }

@@ -16,6 +16,16 @@ const os = require('os')
 const path = require('path')
 const { spawn } = require('child_process')
 
+/** The folders IRIS Desktop's own installer uses on Windows. */
+function windowsFolders (env = process.env) {
+  const w = path.win32
+  return [
+    env.LOCALAPPDATA && w.join(env.LOCALAPPDATA, 'IRIS'),
+    env.LOCALAPPDATA && w.join(env.LOCALAPPDATA, 'Programs', 'IRIS'),
+    env.ProgramFiles && w.join(env.ProgramFiles, 'IRIS')
+  ].filter(Boolean)
+}
+
 /** {cmd, args} that opens IRIS Desktop here, or null when this machine has none we can open. */
 function desktopLauncher ({ platform = process.platform, home = os.homedir(), env = process.env, exists = fs.existsSync } = {}) {
   const has = (p) => { try { return !!p && exists(p) } catch { return false } }
@@ -25,12 +35,7 @@ function desktopLauncher ({ platform = process.platform, home = os.homedir(), en
     return app ? { cmd: '/usr/bin/open', args: ['-g', '-a', app] } : null
   }
   if (platform === 'win32') {
-    const w = path.win32
-    const exe = [
-      env.LOCALAPPDATA && w.join(env.LOCALAPPDATA, 'IRIS', 'IRIS.exe'),
-      env.LOCALAPPDATA && w.join(env.LOCALAPPDATA, 'Programs', 'IRIS', 'IRIS.exe'),
-      env.ProgramFiles && w.join(env.ProgramFiles, 'IRIS', 'IRIS.exe')
-    ].find(has)
+    const exe = windowsFolders(env).map((d) => path.win32.join(d, 'IRIS.exe')).find(has)
     return exe ? { cmd: exe, args: [] } : null
   }
   return null
@@ -47,4 +52,4 @@ function launch (l, { spawnImpl = spawn } = {}) {
   })
 }
 
-module.exports = { desktopLauncher, launch }
+module.exports = { desktopLauncher, launch, windowsFolders }
