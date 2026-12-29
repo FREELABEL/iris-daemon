@@ -58,13 +58,29 @@ function onPath (name, env = process.env, exists) {
  * exited 1 while `iris run` on the same Mac worked. It is the fallback for a node without IRIS.
  */
 function opencodeCommand (prompt, opts = {}) {
+  const run = opts.title ? ['run', '--title', opts.title, prompt] : ['run', prompt]
   const exists = opts.exists || ((p) => { try { return require('fs').existsSync(p) } catch { return false } })
   const iris = candidates(opts.home || process.env.HOME || '').iris.find(exists) ||
     onPath('iris', opts.env, opts.executable) || onPath('iris.exe', opts.env, opts.executable)
-  if (iris) return { cmd: iris, args: ['run', prompt], via: 'iris' }
+  if (iris) return { cmd: iris, args: run, via: 'iris' }
   const found = opts.opencode !== undefined ? opts.opencode : onPath('opencode', opts.env, opts.executable)
-  if (found) return { cmd: found, args: ['run', prompt], via: 'opencode' }
+  if (found) return { cmd: found, args: run, via: 'opencode' }
   return agentCommand(prompt, opts)
+}
+
+/**
+ * The session's name on the computer that does the work (#198109): "From studio-mac: tidy the notes".
+ * Without one the session is named after its prompt, and reads as if someone sitting here typed it.
+ * Null when the job does not say who sent it — a made-up or raw-id sender is worse than none.
+ * One line, control characters out: both parts come from another computer.
+ */
+function senderTitle (task) {
+  // eslint-disable-next-line no-control-regex
+  const line = (v, max) => String(v || '').replace(/[\u0000-\u001f\u007f\s]+/g, ' ').trim().slice(0, max).trim()
+  const from = typeof task?.config?.from === 'string' ? line(task.config.from, 64) : ''
+  if (!from) return null
+  const what = line(task.title, 100)
+  return what ? `From ${from}: ${what}` : `From ${from}`
 }
 
 /**
@@ -89,4 +105,4 @@ function unattendedPermissionEnv (task, env = process.env) {
   return { OPENCODE_PERMISSION: JSON.stringify({ ...current, external_directory: 'deny' }) }
 }
 
-module.exports = { agentCommand, opencodeCommand, onPath, unattendedPermissionEnv }
+module.exports = { agentCommand, opencodeCommand, senderTitle, onPath, unattendedPermissionEnv }

@@ -1859,6 +1859,7 @@ class TaskExecutor {
       // hive_script always uses runProcess (it has its own node handler — don't route through bash)
       let result
       if (runtime !== 'iris_agent' && task.type !== 'hive_script') {
+        require('../lib/sent-files').placeSentFiles(task, workspace.dir)
         result = await this.runRuntimeProcess(task, runtime, workspace, outputLines)
       } else {
         result = await this.runProcess(task, workspace, outputLines, outputStream)
@@ -5494,7 +5495,7 @@ exit 1
 
         case 'opencode':
           // `opencode run`, not `--non-interactive --prompt` (no such flag; --prompt opens the TUI). #188351
-          ;({ cmd, args } = require('./agent-cli').opencodeCommand(agentPrompt))
+          ;({ cmd, args } = require('./agent-cli').opencodeCommand(agentPrompt, { title: require('./agent-cli').senderTitle(task) }))
           break
 
         case 'gemini_cli':

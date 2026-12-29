@@ -66,3 +66,23 @@ test('a task that needs another folder opts out explicitly', () => {
 test('a malformed operator value is replaced, not crashed on', () => {
   assert.deepStrictEqual(perm(unattendedPermissionEnv({}, { OPENCODE_PERMISSION: 'not json' })), { external_directory: 'deny' })
 })
+
+const { senderTitle } = require('../daemon/agent-cli')
+
+test('the session on the receiving computer is named after who asked (#198109)', () => {
+  assert.strictEqual(senderTitle({ title: 'tidy the notes', config: { from: 'studio-mac' } }), 'From studio-mac: tidy the notes')
+  assert.strictEqual(senderTitle({ config: { from: 'studio-mac' } }), 'From studio-mac')
+  // Nobody named: no title at all, never "From undefined" or a raw id.
+  for (const t of [undefined, {}, { config: {} }, { config: { from: ' ' } }, { config: { from: { a: 1 } } }]) assert.strictEqual(senderTitle(t), null)
+})
+
+test('a sender cannot smuggle a second line or terminal codes into the title', () => {
+  assert.strictEqual(senderTitle({ title: 'a\nb', config: { from: 'x\u001b[31m\ny' } }), 'From x [31m y: a b')
+  assert.ok(senderTitle({ title: 't'.repeat(500), config: { from: 'f'.repeat(500) } }).length < 180)
+})
+
+test('the title travels as its own argument, and only when there is one', () => {
+  const iris = { home: '/h', exists: (p) => p === '/h/.iris/bin/iris' }
+  assert.deepStrictEqual(opencodeCommand('fix it', { ...iris, title: 'From a: b' }).args, ['run', '--title', 'From a: b', 'fix it'])
+  assert.deepStrictEqual(opencodeCommand('fix it', { ...iris, title: null }).args, ['run', 'fix it'])
+})
