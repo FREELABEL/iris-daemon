@@ -21,6 +21,10 @@ const { fetchSessionServerJson, findSessionServer, listServerSessions, refusedBo
 const { opencodeActivity } = require('../lib/opencode-activity')
 const { probeHosts } = require('../lib/session-host')
 
+// The engine Desktop recorded, left behind for real on this platform. Loaded here because CI runs this
+// file on real Windows.
+require('./stuck-engine-on-this-platform.test.js')
+
 const TOKEN = 'fake-token-for-tests-only'
 const basic = (p, u = 'opencode') => 'Basic ' + Buffer.from(`${u}:${p}`).toString('base64')
 const DEAD_PID = spawnSync(process.execPath, ['-e', '']).pid

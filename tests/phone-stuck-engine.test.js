@@ -21,7 +21,7 @@ const call = (port, url, headers = {}, method = 'GET') => new Promise((resolve, 
 })
 
 /** `up` is how the stand-in engine behaves: true answers, false drops the connection, 'hang' says nothing. */
-async function setup (t, { leftover = true, closes = true, pageWaitMs } = {}) {
+async function setup (t, { leftover = true, closes = true, pageWaitMs, slowList } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'stuck-'))
   fs.mkdirSync(path.join(home, '.iris'))
   const s = { up: false, t: Date.now(), runs: 0, closed: 0, leftover }
@@ -30,11 +30,13 @@ async function setup (t, { leftover = true, closes = true, pageWaitMs } = {}) {
   const file = path.join(home, '.iris', 'desktop-engine.json')
   const publish = () => fs.writeFileSync(file, JSON.stringify({ port: engine.address().port, password: 'p', pid: process.pid }), { mode: 0o600 })
   publish()
+  const slow = {}
+  slow.promise = new Promise((resolve) => { slow.done = resolve })
   const ep = new PhoneEndpoint({
     getKey: () => 'k', getNodeId: () => 'n', home, now: () => s.t, log: () => {}, name: () => 'Desk', screen: () => null, pageWaitMs,
     launcher: () => ({ cmd: 'x', args: [] }),
     run: async () => { s.runs++; return { ok: true } },
-    leftover: async () => (s.leftover ? 123 : null),
+    leftover: () => (slowList ? slow.promise : Promise.resolve(s.leftover ? 123 : null)),
     close: async () => { s.closed++; if (closes) fs.rmSync(file, { force: true }); return closes }
   })
   ep.start(0)
@@ -47,7 +49,7 @@ async function setup (t, { leftover = true, closes = true, pageWaitMs } = {}) {
   const post = (what, h = { 'x-iris-start': '1' }) => call(port, `/__iris/${what}`, { ...auth, ...h }, 'POST')
   const page = () => call(port, '/', { ...auth, ...NAV })
   const silence = async () => { await state(); await state(); s.t += STUCK_AFTER_MS; return state() }
-  return { s, port, state, post, page, silence, publish, auth }
+  return { s, slow, port, state, post, page, silence, publish, auth }
 }
 
 test('silent for a minute and left behind: Restart closes it and opens IRIS, once', async (t) => {
@@ -121,18 +123,43 @@ test('the count starts again on an answer, a new engine, and after the computer 
 })
 
 test('only the installed app’s own engine, with its parent and the app gone, counts as left behind', async () => {
-  const eng = '/Applications/IRIS.app/Contents/MacOS/iris-cli'
-  const app = '/Applications/IRIS.app/Contents/MacOS/IRIS'
-  const sim = '/Users/a/Library/Developer/CoreSimulator/Devices/X/IRIS.app/IRIS'
-  const at = (list, over = {}) => leftoverEngine({ home: '/Users/a', platform: 'darwin', pidOf: () => 50, list: async () => list, ...over })
-  assert.strictEqual(await at(`   50     1 ${eng}\n  60  2 ${sim}\n`), 50)
-  assert.strictEqual(await at(`50 1 /Users/a${eng}\n`), 50)
-  assert.strictEqual(await at(`50 40 ${eng}\n40 1 ${app}\n`), null, 'its app is open')
-  assert.strictEqual(await at(`50 1 ${eng}\n40 1 ${app}\n`), null, 'a second IRIS is open')
-  assert.strictEqual(await at('50 1 /usr/local/bin/node\n'), null, 'the pid now belongs to something else')
-  assert.strictEqual(await at(''), null)
-  assert.strictEqual(await at(`50 1 ${eng}\n`, { pidOf: () => null }), null)
-  assert.strictEqual(await at(`50 1 ${eng}\n`, { platform: 'win32' }), null)
+  const dir = '/Applications/IRIS.app/Contents/MacOS/'
+  const p = (pid, ppid, exe) => ({ pid, ppid, exe })
+  const at = (rows, over = {}) => leftoverEngine({ home: '/Users/a', platform: 'darwin', pidOf: () => 50, list: async () => rows, ...over })
+  const eng = p(50, 1, dir + 'iris-cli')
+  assert.strictEqual(await at([eng, p(60, 2, '/Users/a/Library/Developer/CoreSimulator/Devices/X/IRIS.app/IRIS')]), 50)
+  assert.strictEqual(await at([p(50, 1, '/Users/a' + dir + 'iris-cli')]), 50)
+  assert.strictEqual(await at([p(50, 40, dir + 'iris-cli'), p(40, 1, dir + 'IRIS')]), null, 'its app is open')
+  assert.strictEqual(await at([eng, p(40, 1, dir + 'IRIS')]), null, 'a second IRIS is open')
+  assert.strictEqual(await at([p(50, 1, '/usr/local/bin/node')]), null, 'the pid now belongs to something else')
+  assert.strictEqual(await at([]), null)
+  assert.strictEqual(await at([eng], { pidOf: () => null }), null)
+  assert.strictEqual(await at([eng], { platform: 'linux' }), null)
+})
+
+test('the same on Windows, where a dead parent’s number is used again and the CLI is iris.exe too', async () => {
+  const dir = 'C:\\Users\\a b\\AppData\\Local\\IRIS\\'
+  const p = (pid, ppid, exe, started, name) => ({ pid, ppid, exe, started, name: name || exe.split('\\').pop() })
+  const at = (rows) => leftoverEngine({ home: 'C:\\Users\\a b', platform: 'win32', env: { LOCALAPPDATA: 'C:\\Users\\a b\\AppData\\Local' }, pidOf: () => 50, list: async () => rows })
+  const eng = p(50, 40, dir + 'iris-cli.exe', 100n)
+  assert.strictEqual(await at([eng]), 50, 'parent gone')
+  assert.strictEqual(await at([p(50, 40, dir.toUpperCase() + 'IRIS-CLI.EXE', 100n)]), 50, 'paths have no case')
+  assert.strictEqual(await at([eng, p(40, 1, 'C:\\Windows\\notepad.exe', 200n)]), 50, 'the parent’s number, used again later')
+  assert.strictEqual(await at([eng, p(40, 1, 'C:\\x\\daemon.exe', 50n)]), null, 'the parent is still there')
+  assert.strictEqual(await at([eng, p(40, 1, 'C:\\x\\y.exe', null)]), null, 'cannot tell: leave it alone')
+  assert.strictEqual(await at([eng, p(41, 1, dir + 'IRIS.exe', 200n)]), null, 'an IRIS window is open')
+  assert.strictEqual(await at([eng, p(41, 1, null, 200n, 'IRIS.exe')]), null, 'one we cannot read may be the app')
+  assert.strictEqual(await at([eng, p(41, 1, 'C:\\Users\\a b\\.iris\\bin\\iris.exe', 200n)]), 50, 'the command line is not the app')
+  assert.strictEqual(await at([p(50, 40, 'C:\\other\\iris-cli.exe', 100n)]), null, 'not the installed one')
+})
+
+test('a slow process list never holds the page up; the button follows', async (t) => {
+  const { state, silence, slow } = await setup(t, { slowList: true })
+  const t0 = Date.now()
+  assert.strictEqual(await silence(), 'not_answering')
+  assert.ok(Date.now() - t0 < 4000, 'well inside the page’s 5 s')
+  slow.done(123)
+  assert.strictEqual(await state(), 'stuck')
 })
 
 test('closing: asked, then forced, and never a pid that changed hands in between', async () => {

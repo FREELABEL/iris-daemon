@@ -90,6 +90,8 @@ const SCREEN_VIEWER = 'vnc.html?autoconnect=1&resize=scale&reconnect=1&path=__ir
 const RESTART_GRACE_MS = 90_000
 /** A start we asked for has this long to answer before the page says it did not. */
 const START_WAIT_MS = 45_000
+const LOOK_EVERY_MS = 10_000
+const LOOK_WAIT_MS = 1000
 /** A page load the engine accepted but has not begun to answer by now gets the page, not a blank tab. */
 const PAGE_WAIT_MS = 20_000
 const OFF = { error: 'remote_access_off', message: 'Remote access to this computer is off (IRIS Desktop → Settings → Hive → "Allow access to this computer").' }
@@ -556,6 +558,8 @@ class DesktopState {
   constructor ({ engine, launcher = desktopLauncher, run = launch, now = () => Date.now(), log = () => {}, watch = new EngineWatch({ engine, now }), leftover = async () => null, close = async () => false }) {
     Object.assign(this, { engine, launcher, run, now, log, watch, leftover, close })
     this.canRestart = false
+    this.lookedAt = null
+    this.looking = null
     this.lastSeen = null
     this.askedAt = null
   }
@@ -571,7 +575,17 @@ class DesktopState {
   async check () {
     try {
       await this.watch.check()
-      this.canRestart = this.watch.stuck() && !!this.launcher() && !!(await this.leftover())
+      if (!this.watch.stuck() || !this.launcher()) { this.canRestart = false; this.lookedAt = null; return }
+      // Listing processes takes a second or more on Windows, and the page gives up on an answer after
+      // 5 s: look at most every 10 s, wait 1 s for it, and let the next check have the result.
+      // Closing looks again for itself, so an old answer here can never close anything.
+      if (!this.looking && (this.lookedAt === null || this.now() - this.lookedAt >= LOOK_EVERY_MS)) {
+        this.lookedAt = this.now()
+        this.looking = this.leftover().then((pid) => { this.canRestart = !!pid }, () => { this.canRestart = false }).finally(() => { this.looking = null })
+      }
+      let timer
+      if (this.looking) await Promise.race([this.looking, new Promise((resolve) => { timer = setTimeout(resolve, LOOK_WAIT_MS) })])
+      clearTimeout(timer)
     } catch (err) { this.canRestart = false; this.log(`engine check failed: ${err.message}`) }
   }
 
