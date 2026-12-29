@@ -62,12 +62,14 @@ function closedPage ({ state, name }) {
   // It asks this machine how it is every 2 s and loads IRIS after SETTLED good answers in a row, not
   // the first: IRIS Desktop restarts this daemon about a second after it opens, and loading then lands
   // on the browser's own error page (seen on a real Mac, 2026-12-29). Same for a refusal, which a
-  // daemon still starting can give. A missed answer starts the count again. The header on the
+  // daemon still starting can give. A missed answer starts the count again.
+  // `asked` is odd while a press is being carried out: closing a frozen engine takes seconds, and what
+  // the machine says meanwhile (still stuck) would undo "Starting" and look like nothing happened. The header on the
   // POST is what proves the page is ours: another site cannot send it (the preflight refuses).
-  const script = `(function(){var Y=${JSON.stringify(BUSY)},B=${JSON.stringify(BUTTON)},W=${JSON.stringify(CLOSED).replace(/</g, '\\u003c')},$=function(i){return document.getElementById(i)},cur=${JSON.stringify(state)},ok=0;
+  const script = `(function(){var Y=${JSON.stringify(BUSY)},B=${JSON.stringify(BUTTON)},W=${JSON.stringify(CLOSED).replace(/</g, '\\u003c')},$=function(i){return document.getElementById(i)},cur=${JSON.stringify(state)},ok=0,asked=0;
 function show(s){if(!W[s]||s===cur)return;cur=s;document.title=W[s][0]+' · IRIS';$('h').textContent=W[s][0];$('p').textContent=W[s][1];$('bar').hidden=Y.indexOf(s)<0;$('go').hidden=!B[s];if(B[s])$('go').textContent=B[s]}
-function poll(){fetch('${STATE}',{cache:'no-store',credentials:'same-origin',signal:AbortSignal.timeout(5000)}).then(function(r){if(r.status===401||r.status===403)return 'running';return r.json().then(function(j){return j.state})}).then(function(s){if(s==='running'){if(++ok>=${SETTLED})return location.reload()}else{ok=0;show(s)}setTimeout(poll,2000)}).catch(function(){ok=0;setTimeout(poll,2000)})}
-$('go').onclick=function(){var u=cur==='stuck'?'${RESTART}':'${START}';show('starting');fetch(u,{method:'POST',headers:{'x-iris-start':'1'},credentials:'same-origin'}).then(function(r){if(!r.ok)show('failed')}).catch(function(){show('failed')})};
+function poll(){var a=asked;fetch('${STATE}',{cache:'no-store',credentials:'same-origin',signal:AbortSignal.timeout(5000)}).then(function(r){if(r.status===401||r.status===403)return 'running';return r.json().then(function(j){return j.state})}).then(function(s){if(s==='running'){if(++ok>=${SETTLED})return location.reload()}else{ok=0;if(a===asked&&!(a%2))show(s)}setTimeout(poll,2000)}).catch(function(){ok=0;setTimeout(poll,2000)})}
+$('go').onclick=function(){var u=cur==='stuck'?'${RESTART}':'${START}';asked++;show('starting');fetch(u,{method:'POST',headers:{'x-iris-start':'1'},credentials:'same-origin'}).then(function(r){asked++;if(!r.ok)show('failed')}).catch(function(){asked++;show('failed')})};
 setTimeout(poll,2000)})()`
   return page(h, name, inner, script)
 }
