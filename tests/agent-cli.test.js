@@ -27,14 +27,24 @@ test('the prompt is one argument, never split or shell-interpolated', () => {
 
 const { opencodeCommand } = require('../daemon/agent-cli')
 
+const noIris = { home: '/h', exists: () => false, env: { PATH: '/bin' }, executable: () => false }
+
 test('the opencode runtime uses `opencode run`, never the TUI flag that hangs (#188351)', () => {
-  assert.deepStrictEqual(opencodeCommand('fix it', { opencode: '/usr/bin/opencode' }), { cmd: '/usr/bin/opencode', args: ['run', 'fix it'], via: 'opencode' })
+  assert.deepStrictEqual(opencodeCommand('fix it', { ...noIris, opencode: '/usr/bin/opencode' }), { cmd: '/usr/bin/opencode', args: ['run', 'fix it'], via: 'opencode' })
 })
 
-test('no opencode on the node: the node\'s own iris runs it non-interactively', () => {
-  const r = opencodeCommand('fix it', { opencode: null, home: '/h', exists: (p) => p === '/h/.iris/bin/iris' })
-  assert.deepStrictEqual(r.args, ['run', 'fix it'])
-  assert.strictEqual(r.via, 'iris')
+test("the node's own iris runs it even when another opencode is on the PATH (#198105)", () => {
+  const r = opencodeCommand('fix it', { opencode: '/opt/homebrew/bin/opencode', home: '/h', exists: (p) => p === '/h/.iris/bin/iris' })
+  assert.deepStrictEqual(r, { cmd: '/h/.iris/bin/iris', args: ['run', 'fix it'], via: 'iris' })
+})
+
+test('an iris found only on the PATH also comes before opencode (#198105)', () => {
+  const r = opencodeCommand('fix it', { home: '/h', exists: () => false, env: { PATH: '/a:/b' }, executable: (p) => p === '/b/iris' || p === '/a/opencode' })
+  assert.strictEqual(r.cmd, '/b/iris')
+})
+
+test('neither on the node: the bare name `iris`', () => {
+  assert.strictEqual(opencodeCommand('fix it', { ...noIris, opencode: null }).cmd, 'iris')
 })
 
 const { unattendedPermissionEnv } = require('../daemon/agent-cli')

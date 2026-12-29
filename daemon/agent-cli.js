@@ -50,11 +50,19 @@ function onPath (name, env = process.env, exists) {
  * The `opencode` runtime (#188351). The executor ran `opencode --non-interactive --prompt <p>`:
  * OpenCode has no --non-interactive flag (it printed its help and exited 1 on every task), and its
  * top-level --prompt starts the interactive TUI — which, with no TTY, never exits and ignores
- * SIGTERM. The non-interactive form is `opencode run <message>`. No OpenCode on the node: the
- * node's own `iris` (an OpenCode build) runs it the same way.
+ * SIGTERM. The non-interactive form is `opencode run <message>`.
+ *
+ * The node's own `iris` (an OpenCode build) runs it when there is one (#198105). An `opencode` on
+ * the PATH used to win: a Mac with Homebrew OpenCode 1.14.50 opened IRIS's database with it, could
+ * not write (`NOT NULL constraint failed: session_message.seq`), and every agent task sent there
+ * exited 1 while `iris run` on the same Mac worked. It is the fallback for a node without IRIS.
  */
 function opencodeCommand (prompt, opts = {}) {
-  const found = opts.opencode !== undefined ? opts.opencode : onPath('opencode', opts.env)
+  const exists = opts.exists || ((p) => { try { return require('fs').existsSync(p) } catch { return false } })
+  const iris = candidates(opts.home || process.env.HOME || '').iris.find(exists) ||
+    onPath('iris', opts.env, opts.executable) || onPath('iris.exe', opts.env, opts.executable)
+  if (iris) return { cmd: iris, args: ['run', prompt], via: 'iris' }
+  const found = opts.opencode !== undefined ? opts.opencode : onPath('opencode', opts.env, opts.executable)
   if (found) return { cmd: found, args: ['run', prompt], via: 'opencode' }
   return agentCommand(prompt, opts)
 }
