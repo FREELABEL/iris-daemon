@@ -161,3 +161,34 @@ test('the page waits out the daemon restart that opening IRIS Desktop causes', a
   assert.match(f.title, /didn’t start/, 'the tab says what the page says')
   assert.equal(f.title, `${f.heading} · IRIS`)
 })
+
+test('after the press the page keeps saying Starting until the machine has done it', async () => {
+  const vm = require('node:vm')
+  const { closedPage } = require('../daemon/phone-page')
+  const script = /<script>([\s\S]*)<\/script>/.exec(closedPage({ state: 'stuck', name: 'x' }))[1]
+  const els = {}
+  const timers = []
+  const gets = []
+  let post
+  vm.runInNewContext(script, {
+    document: { getElementById: (i) => (els[i] ||= {}) },
+    AbortSignal: { timeout: () => null },
+    location: { reload: () => {} },
+    setTimeout: (f) => timers.push(f),
+    fetch: (u, o) => new Promise((resolve) => { if (o.method === 'POST') post = { u, resolve }; else gets.push((state) => resolve({ status: 200, json: async () => ({ state }) })) })
+  })
+  const settle = () => new Promise(setImmediate)
+  timers.shift()() // a check is already on its way when they press
+  els.go.onclick()
+  assert.equal(post.u, '/__iris/restart')
+  gets.shift()('stuck'); await settle()
+  assert.match(els.h.textContent, /^Starting/)
+  timers.shift()(); gets.shift()('stuck'); await settle()
+  assert.match(els.h.textContent, /^Starting/)
+  timers.shift()() // asked before it finished, answered after
+  post.resolve({ ok: true }); await settle()
+  gets.shift()('stuck'); await settle()
+  assert.match(els.h.textContent, /^Starting/)
+  timers.shift()(); gets.shift()('stuck'); await settle()
+  assert.match(els.h.textContent, /stuck/, 'and a real failure still shows')
+})

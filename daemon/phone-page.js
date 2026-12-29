@@ -9,6 +9,7 @@
  */
 
 const START = '/__iris/start'
+const RESTART = '/__iris/restart'
 const STATE = '/__iris/state'
 const LAUNCHER = 'https://heyiris.io/app'
 
@@ -40,8 +41,13 @@ const CLOSED = {
   starting: ['Starting IRIS Desktop', 'This usually takes a few seconds. This page opens it when it’s ready.'],
   closed: ['IRIS Desktop isn’t running on this computer', 'The computer is on, but the app is closed. You can start it from here.'],
   closed_no_start: ['IRIS Desktop isn’t running on this computer', 'The computer is on, but the app is closed. Open IRIS Desktop there and this page will connect.'],
+  not_answering: ['IRIS isn’t answering', 'The computer is on, but IRIS isn’t replying. This page keeps trying. If it doesn’t come back in a minute or two, quit IRIS on that computer and open it again.'],
+  stuck: ['IRIS is stuck on this computer', 'It stopped answering and won’t come back by itself. You can restart it from here.'],
   failed: ['IRIS Desktop didn’t start', 'We asked this computer to open it and it hasn’t answered. Someone may need to sign in to the computer first. This page keeps checking.']
 }
+
+const BUSY = ['restarting', 'starting', 'not_answering']
+const BUTTON = { closed: 'Start IRIS Desktop', failed: 'Start IRIS Desktop', stuck: 'Restart IRIS Desktop' }
 
 /** Good answers in a row, 2 s apart, before the page loads IRIS. */
 const SETTLED = 3
@@ -49,19 +55,21 @@ const SETTLED = 3
 /** The page for "IRIS Desktop is not running here". `state` is one of CLOSED's keys. */
 function closedPage ({ state, name }) {
   const [h, p] = CLOSED[state]
-  const busy = state === 'restarting' || state === 'starting'
+  const busy = BUSY.includes(state)
   const inner = `<div role="status" aria-live="polite"><h1 id="h">${h}</h1><p class="lede" id="p">${p}</p></div>
 <div class="bar" id="bar"${busy ? '' : ' hidden'}><i></i></div>
-<div class="actions"><button class="btn" id="go" type="button"${state === 'closed' || state === 'failed' ? '' : ' hidden'}>Start IRIS Desktop</button>${pickAnother}</div>`
+<div class="actions"><button class="btn" id="go" type="button"${BUTTON[state] ? '' : ' hidden'}>${BUTTON[state] || BUTTON.closed}</button>${pickAnother}</div>`
   // It asks this machine how it is every 2 s and loads IRIS after SETTLED good answers in a row, not
   // the first: IRIS Desktop restarts this daemon about a second after it opens, and loading then lands
   // on the browser's own error page (seen on a real Mac, 2026-12-29). Same for a refusal, which a
-  // daemon still starting can give. A missed answer starts the count again. The header on the
+  // daemon still starting can give. A missed answer starts the count again.
+  // `asked` is odd while a press is being carried out: closing a frozen engine takes seconds, and what
+  // the machine says meanwhile (still stuck) would undo "Starting" and look like nothing happened. The header on the
   // POST is what proves the page is ours: another site cannot send it (the preflight refuses).
-  const script = `(function(){var W=${JSON.stringify(CLOSED).replace(/</g, '\\u003c')},$=function(i){return document.getElementById(i)},cur=${JSON.stringify(state)},ok=0;
-function show(s){if(!W[s]||s===cur)return;cur=s;document.title=W[s][0]+' · IRIS';$('h').textContent=W[s][0];$('p').textContent=W[s][1];$('bar').hidden=!(s==='restarting'||s==='starting');$('go').hidden=!(s==='closed'||s==='failed')}
-function poll(){fetch('${STATE}',{cache:'no-store',credentials:'same-origin',signal:AbortSignal.timeout(5000)}).then(function(r){if(r.status===401||r.status===403)return 'running';return r.json().then(function(j){return j.state})}).then(function(s){if(s==='running'){if(++ok>=${SETTLED})return location.reload()}else{ok=0;show(s)}setTimeout(poll,2000)}).catch(function(){ok=0;setTimeout(poll,2000)})}
-$('go').onclick=function(){show('starting');fetch('${START}',{method:'POST',headers:{'x-iris-start':'1'},credentials:'same-origin'}).then(function(r){if(!r.ok)show('failed')}).catch(function(){show('failed')})};
+  const script = `(function(){var Y=${JSON.stringify(BUSY)},B=${JSON.stringify(BUTTON)},W=${JSON.stringify(CLOSED).replace(/</g, '\\u003c')},$=function(i){return document.getElementById(i)},cur=${JSON.stringify(state)},ok=0,asked=0;
+function show(s){if(!W[s]||s===cur)return;cur=s;document.title=W[s][0]+' · IRIS';$('h').textContent=W[s][0];$('p').textContent=W[s][1];$('bar').hidden=Y.indexOf(s)<0;$('go').hidden=!B[s];if(B[s])$('go').textContent=B[s]}
+function poll(){var a=asked;fetch('${STATE}',{cache:'no-store',credentials:'same-origin',signal:AbortSignal.timeout(5000)}).then(function(r){if(r.status===401||r.status===403)return 'running';return r.json().then(function(j){return j.state})}).then(function(s){if(s==='running'){if(++ok>=${SETTLED})return location.reload()}else{ok=0;if(a===asked&&!(a%2))show(s)}setTimeout(poll,2000)}).catch(function(){ok=0;setTimeout(poll,2000)})}
+$('go').onclick=function(){var u=cur==='stuck'?'${RESTART}':'${START}';asked++;show('starting');fetch(u,{method:'POST',headers:{'x-iris-start':'1'},credentials:'same-origin'}).then(function(r){asked++;if(!r.ok)show('failed')}).catch(function(){asked++;show('failed')})};
 setTimeout(poll,2000)})()`
   return page(h, name, inner, script)
 }
@@ -71,8 +79,7 @@ const REFUSED = {
   unauthorized: ['Open this computer again', 'For your security, a link to a computer stops working after a while. Open it again to carry on where you were.', 'Open again', LAUNCHER],
   machine_key_changed: ['This computer needs reconnecting', 'Its security key changed. Its owner needs to open IRIS on it once, then you can open it again.', 'Try again', LAUNCHER],
   not_member: ['You don’t have access to this computer', 'Its owner has changed who can open it. Ask them if you need it back.', 'See your computers', `${LAUNCHER}?pick=1`],
-  off: ['Browser access is off', 'On that computer, open IRIS, go to Settings, then Hive, and turn on access to this computer.', 'Try again', LAUNCHER],
-  engine_unreachable: ['IRIS isn’t answering', 'The app is open on this computer but didn’t reply. Try again in a minute. If it still doesn’t, quit IRIS on that computer and open it again.', 'Try again', '/']
+  off: ['Browser access is off', 'On that computer, open IRIS, go to Settings, then Hive, and turn on access to this computer.', 'Try again', LAUNCHER]
 }
 
 function refusedPage (kind, name) {
@@ -86,8 +93,7 @@ const kindOf = (error) => ({
   machine_key_changed: 'machine_key_changed',
   'no longer a member': 'not_member',
   remote_access_off: 'off',
-  phone_not_enabled: 'off',
-  engine_unreachable: 'engine_unreachable'
+  phone_not_enabled: 'off'
 })[error] || null
 
 const PAGE_HEADERS = {
@@ -98,4 +104,4 @@ const PAGE_HEADERS = {
   'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 }
 
-module.exports = { closedPage, refusedPage, kindOf, PAGE_HEADERS, START, STATE }
+module.exports = { closedPage, refusedPage, kindOf, PAGE_HEADERS, START, RESTART, STATE }
