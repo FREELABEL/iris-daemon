@@ -428,11 +428,11 @@ test('switch and heartbeat report: off by default, explicit when off, engine run
   const off = new PhoneEndpoint({ getKey: () => KEY, getNodeId: () => NODE, home: none, now: () => NOW, log: () => {} })
   off.tick()
   assert.strictEqual(off.server, null, 'nothing listens while off')
-  assert.deepStrictEqual(off.report(), { enabled: false, url: null, urls: [], engine: 'stopped', hp2: true, screen: false, updated_at: new Date(NOW).toISOString() })
+  assert.deepStrictEqual(off.report(), { enabled: false, url: null, urls: [], engine: 'stopped', hp2: true, closed_page: true, screen: false, updated_at: new Date(NOW).toISOString() })
 
   const { ep, home } = await setup(t)
   const r = ep.report()
-  assert.deepStrictEqual({ ...r, updated_at: undefined }, { enabled: true, url: 'https://box-phone.t.heyiris.io', urls: [], engine: 'running', hp2: true, screen: false, updated_at: undefined })
+  assert.deepStrictEqual({ ...r, updated_at: undefined }, { enabled: true, url: 'https://box-phone.t.heyiris.io', urls: [], engine: 'running', hp2: true, closed_page: true, screen: false, updated_at: undefined })
   assert.ok(!Number.isNaN(Date.parse(r.updated_at)))
   fs.writeFileSync(path.join(home, '.iris', 'remote-access.json'), JSON.stringify({ allow: false }))
   assert.strictEqual(ep.report().enabled, false, 'remote access off: the platform must not hand out tokens for it')
