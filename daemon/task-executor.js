@@ -1859,6 +1859,7 @@ class TaskExecutor {
       // hive_script always uses runProcess (it has its own node handler — don't route through bash)
       let result
       if (runtime !== 'iris_agent' && task.type !== 'hive_script') {
+        require('../lib/sent-files').placeSentFiles(task, workspace.dir)
         result = await this.runRuntimeProcess(task, runtime, workspace, outputLines)
       } else {
         result = await this.runProcess(task, workspace, outputLines, outputStream)
@@ -5494,7 +5495,7 @@ exit 1
 
         case 'opencode':
           // `opencode run`, not `--non-interactive --prompt` (no such flag; --prompt opens the TUI). #188351
-          ;({ cmd, args } = require('./agent-cli').opencodeCommand(agentPrompt))
+          ;({ cmd, args } = require('./agent-cli').opencodeCommand(agentPrompt, { title: require('./agent-cli').senderTitle(task) }))
           break
 
         case 'gemini_cli':
@@ -5529,6 +5530,16 @@ exit 1
       // these keep the split the OS already gave us so the result can carry it.
       const stdoutLines = []
       const stderrLines = []
+      // The answer as the agent wrote it, blank lines included (#198106). The line lists drop empty
+      // lines, which ran an agent's paragraphs together, and this path returned neither stream.
+      let rawStdout = ''
+      let rawStderr = ''
+      // Redacted again as a whole: a secret split across two chunks is not caught at arrival.
+      const streams = () => ({
+        stdout: nodeVault.redactSecrets(rawStdout, task._vaultSecrets).trimEnd(),
+        stderr: nodeVault.redactSecrets(rawStderr, task._vaultSecrets).trimEnd()
+      })
+      const failed = (message, exitCode) => Object.assign(new Error(message), streams(), { exitCode })
       const irisPathRuntime = path.join(os.homedir(), '.iris', 'bin')
       const child = spawn(cmd, args, {
         cwd: workspace.projectDir,
@@ -5562,7 +5573,12 @@ exit 1
       // came (#188351); a payload, when there is one, is written first.
       require('./child-lifecycle').closeStdin(child, stdinPayload)
 
+      // A character split across two chunks is decoded whole.
+      child.stdout.setEncoding('utf8')
+      child.stderr.setEncoding('utf8')
+
       child.stdout.on('data', (data) => {
+        rawStdout += data
         // Redacted at arrival (#187915): outputLines, the live stream and the daemon log all
         // read from these lines, so a script that prints the password prints it nowhere.
         const lines = nodeVault.redactSecrets(data.toString(), task._vaultSecrets).split('\n').filter(Boolean)
@@ -5581,6 +5597,7 @@ exit 1
       })
 
       child.stderr.on('data', (data) => {
+        rawStderr += data
         const lines = nodeVault.redactSecrets(data.toString(), task._vaultSecrets).split('\n').filter(Boolean)
         stderrLines.push(...lines)
         outputLines.push(...lines.map((l) => `[stderr] ${l}`))
@@ -5604,7 +5621,7 @@ exit 1
       const timer = setTimeout(() => {
         // The agent and all it started (#192109). Not once it exited: its pid may be someone else's.
         if (!require('./child-lifecycle').hasExited(child)) require('./task-stop').killTaskTree(child.pid, 5000)
-        reject(new Error(`Runtime ${runtime} timed out after ${rtTimeoutLabel}s`))
+        reject(failed(`Runtime ${runtime} timed out after ${rtTimeoutLabel}s`))
       }, timeout)
 
       child.on('close', (code) => {
@@ -5628,14 +5645,15 @@ exit 1
                 if (at !== -1) outputLines.splice(at, 1)
               }
               outputLines.push(...reply.content.split('\n'))
+              rawStdout = reply.content
             }
           }
         }
 
         if (code === 0) {
-          resolve({ exitCode: 0 })
+          resolve({ exitCode: 0, ...streams() })
         } else {
-          reject(new Error(`Runtime ${runtime} exited with code ${code}`))
+          reject(failed(`Runtime ${runtime} exited with code ${code}`, code))
         }
       })
 
