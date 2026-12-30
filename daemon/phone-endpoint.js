@@ -42,6 +42,15 @@
  * chat reaches, so an hp2 pass whose role is not "owner" is refused (403). The engine's credentials
  * and the viewer header are never sent there. /__iris/screen/ itself sends the browser to the viewer
  * page, connected and scaled to the phone: open <url>/__iris/screen/?iris_token=<pass>.
+ *
+ * IRIS DESKTOP IS CLOSED. The app still gets {"error":"desktop_not_running"}; a browser's page load
+ * gets a page (phone-page.js, #198122) that waits and opens IRIS when it is back. Behind the same gate:
+ *   GET  /__iris/state   {"state": running | restarting | starting | closed | closed_no_start | failed}
+ *   POST /__iris/start   opens IRIS Desktop here (desktop-launch.js). Needs `x-iris-start: 1`, which
+ *                        another site cannot send. Refused while IRIS closed only moments ago: that is
+ *                        usually an update, and opening the app mid-install can break the install.
+ *   POST /__iris/restart closes an engine that is stuck AND left behind by a closed app, then opens
+ *                        IRIS Desktop (stuck-engine.js). Same header. Refused in every other case.
  */
 
 const http = require('http')
@@ -52,6 +61,9 @@ const path = require('path')
 const os = require('os')
 const { desktopEngines } = require('../lib/engine-auth')
 const { remoteAccessAllowed, remoteAccessFile } = require('./remote-access')
+const { desktopLauncher, launch } = require('./desktop-launch')
+const { closedPage, refusedPage, kindOf, PAGE_HEADERS, START, RESTART, STATE } = require('./phone-page')
+const { EngineWatch, leftoverEngine, closeLeftover } = require('./stuck-engine')
 
 const PREFIX = 'hp1'
 const PREFIX2 = 'hp2'
@@ -74,6 +86,14 @@ const SCREEN_OWNER_ONLY = { error: 'screen_owner_only', message: "Only this mach
 const SCREEN_NONE = { error: 'no_screen', message: 'This machine has no screen (it is not a desktop machine).' }
 // The viewer page, connected, scaled to the window, reconnecting, its WebSocket under our prefix.
 const SCREEN_VIEWER = 'vnc.html?autoconnect=1&resize=scale&reconnect=1&path=__iris%2Fscreen%2Fwebsockify'
+/** IRIS closed less than this ago is "restarting" (an update took 48 s), not "closed". */
+const RESTART_GRACE_MS = 90_000
+/** A start we asked for has this long to answer before the page says it did not. */
+const START_WAIT_MS = 45_000
+const LOOK_EVERY_MS = 10_000
+const LOOK_WAIT_MS = 1000
+/** A page load the engine accepted but has not begun to answer by now gets the page, not a blank tab. */
+const PAGE_WAIT_MS = 20_000
 const OFF = { error: 'remote_access_off', message: 'Remote access to this computer is off (IRIS Desktop → Settings → Hive → "Allow access to this computer").' }
 
 const settingsFile = (home = os.homedir()) => path.join(home, '.iris', 'phone.json')
@@ -329,7 +349,7 @@ function screenHeaders (headers, port) {
   return out
 }
 
-function createHandlers ({ getKey, getNodeId, settings, allowed, engine, screen = () => null, access = OPEN_ACCESS, keyRevoked = () => false, now = () => Date.now(), log = () => {} }) {
+function createHandlers ({ getKey, getNodeId, settings, allowed, engine, screen = () => null, access = OPEN_ACCESS, keyRevoked = () => false, now = () => Date.now(), log = () => {}, desktop = null, name = () => null, pageWaitMs = PAGE_WAIT_MS }) {
   // Connections opened with an hp2 pass, by viewer id, so a removed member's open event streams and
   // terminals can be closed (dropRemoved) — not just their next request refused.
   const open = new Map()
@@ -374,15 +394,36 @@ function createHandlers ({ getKey, getNodeId, settings, allowed, engine, screen 
       return { screen: sc, port: sc.port, url: sp, clean: url, viewer: null, who: v.who, exp: v.exp, fromQuery, token }
     }
     const e = engine()
-    if (!e) return { status: 503, body: { error: 'desktop_not_running' } }
+    if (!e) return { status: 503, body: { error: 'desktop_not_running' }, closed: true, clean: url, who: v.who, exp: v.exp, fromQuery, token }
     return { engine: e, port: Number(e.base.split(':').pop()), url, clean: url, viewer: v.viewer, who: v.who, exp: v.exp, fromQuery, token }
+  }
+
+  /** Where IRIS Desktop is, for the page. Without `desktop` (tests, old callers): just closed. */
+  const closedState = (closed) => {
+    const s = desktop ? desktop.state() : closed ? 'closed_no_start' : 'not_answering'
+    // It is answering again already: the page confirms that for itself, then loads IRIS.
+    return s === 'running' ? 'not_answering' : s
+  }
+
+  /** A refusal: a page for a person's page load, the JSON for everything else. */
+  function refuse (req, res, status, body, origin) {
+    if (req.method === 'GET' && isNavigation(req.headers) && !res.headersSent) {
+      const closed = body.error === 'desktop_not_running' || body.error === 'engine_unreachable'
+      const kind = kindOf(body.error)
+      if (closed || kind) {
+        res.writeHead(status, PAGE_HEADERS)
+        // The computer's name only to someone whose pass was good.
+        return res.end(closed ? closedPage({ state: closedState(body.error === 'desktop_not_running'), name: name() }) : refusedPage(kind, null))
+      }
+    }
+    send(res, status, body, origin)
   }
 
   const headersFor = (req, g) => (g.screen ? screenHeaders(req.headers, g.port) : forwardHeaders(req.headers, g.engine, g.port, g.viewer))
 
   function request (req, res) {
     const origin = req.headers.origin
-    if (!allowed()) return send(res, 403, OFF, origin)
+    if (!allowed()) return refuse(req, res, 403, OFF, origin)
     if (req.method === 'OPTIONS' && req.headers['access-control-request-method']) {
       // A preflight carries no credentials, so it is answered here, for the app's origin only.
       if (!APP_ORIGINS.has(origin)) { res.writeHead(403); return res.end() }
@@ -397,8 +438,15 @@ function createHandlers ({ getKey, getNodeId, settings, allowed, engine, screen 
     if (req.method === 'GET' && req.url === HEALTH) return send(res, 200, { ok: true }, origin)
 
     const g = gate(req)
-    if (g.status) return send(res, g.status, g.body, origin)
+    if (g.status && !g.closed) return refuse(req, res, g.status, g.body, origin)
     if (g.who) track(g.who.id, req.socket)
+
+    const own = String(g.clean).split('?')[0]
+    if (desktop && req.method === 'GET' && own === STATE) return desktop.check().then(() => send(res, 200, { state: desktop.state() }, origin))
+    if (desktop && req.method === 'POST' && (own === START || own === RESTART)) {
+      if (req.headers['x-iris-start'] !== '1') return send(res, 403, { error: 'forbidden' }, origin)
+      return (own === START ? desktop.start(g.who) : desktop.restart(g.who)).then((r) => send(res, r.ok ? 202 : 409, r.ok ? { state: 'starting' } : { error: r.error, state: desktop.state() }, origin))
+    }
 
     // A page opened with ?iris_token= (the web app's launcher hands over this way): keep the pass as
     // this machine's cookie and send the browser to the same address without it (#196231).
@@ -418,6 +466,8 @@ function createHandlers ({ getKey, getNodeId, settings, allowed, engine, screen 
       })
       return res.end(handoverPage(clean))
     }
+    // After the hand-over, so the closed page has the cookie it asks /__iris/state with.
+    if (g.closed) return refuse(req, res, g.status, g.body, origin)
 
     // The screen's root sends the browser to the viewer page (a relative path, so it stays on this machine).
     if (g.screen && req.method === 'GET' && g.url.split('?')[0] === '/') {
@@ -425,7 +475,21 @@ function createHandlers ({ getKey, getNodeId, settings, allowed, engine, screen 
       return res.end()
     }
 
+    // A page load for an engine already known to be silent: ask it once more, and say so if it is.
+    const page = !!g.engine && req.method === 'GET' && isNavigation(req.headers)
+    if (page && desktop && desktop.watch.gone()) {
+      return desktop.check().then(() => (desktop.silent() ? refuse(req, res, 502, { error: 'engine_unreachable' }, origin) : forward(req, res, g, origin, page)))
+    }
+    forward(req, res, g, origin, page)
+  }
+
+  function forward (req, res, g, origin, page) {
+    if (res.destroyed) return
     const up = http.request({ host: '127.0.0.1', port: g.port, method: req.method, path: g.url, headers: headersFor(req, g) })
+    if (page) {
+      const timer = setTimeout(() => up.destroy(new Error('no answer')), pageWaitMs)
+      for (const e of ['response', 'close']) up.once(e, () => clearTimeout(timer))
+    }
     up.on('response', (ur) => {
       const headers = {}
       for (const [k, v] of Object.entries(ur.headers)) if (!HOP.has(k)) headers[k] = v
@@ -436,8 +500,10 @@ function createHandlers ({ getKey, getNodeId, settings, allowed, engine, screen 
     })
     up.on('error', (err) => {
       if (res.headersSent) return res.destroy()
-      if (err.code === 'ECONNREFUSED') return send(res, 503, { error: g.screen ? 'screen_not_running' : 'desktop_not_running' }, origin)
-      send(res, 502, { error: 'engine_unreachable', message: err.message }, origin)
+      if (err.code === 'ECONNREFUSED') return refuse(req, res, 503, { error: g.screen ? 'screen_not_running' : 'desktop_not_running' }, origin)
+      const no = () => refuse(req, res, 502, { error: 'engine_unreachable', message: err.message }, origin)
+      if (page && desktop) return desktop.check().then(no)
+      no()
     })
     res.on('close', () => { if (!res.writableFinished) up.destroy() })
     req.pipe(up)
@@ -484,9 +550,99 @@ function machineScreen (marker = '/opt/iris-machine/DESKTOP') {
   return fs.existsSync(marker) ? { port: 6080 } : null
 }
 
+/**
+ * Whether IRIS Desktop is open here, and opening it (phone-page.js). `seen()` is called on every
+ * tick and request, so "closed just now" is known without anyone having been connected at the time.
+ */
+class DesktopState {
+  constructor ({ engine, launcher = desktopLauncher, run = launch, now = () => Date.now(), log = () => {}, watch = new EngineWatch({ engine, now }), leftover = async () => null, close = async () => false }) {
+    Object.assign(this, { engine, launcher, run, now, log, watch, leftover, close })
+    this.canRestart = false
+    this.lookedAt = null
+    this.looking = null
+    this.lastSeen = null
+    this.askedAt = null
+  }
+
+  seen () {
+    if (!this.engine()) return false
+    this.lastSeen = this.now()
+    if (!this.watch.silent()) this.askedAt = null
+    return true
+  }
+
+  /** Ask the engine whether it is there, and if it is stuck, whether it is ours to close. Never throws. */
+  async check () {
+    try {
+      await this.watch.check()
+      if (!this.watch.stuck() || !this.launcher()) { this.canRestart = false; this.lookedAt = null; return }
+      // Listing processes takes a second or more on Windows, and the page gives up on an answer after
+      // 5 s: look at most every 10 s, wait 1 s for it, and let the next check have the result.
+      // Closing looks again for itself, so an old answer here can never close anything.
+      if (!this.looking && (this.lookedAt === null || this.now() - this.lookedAt >= LOOK_EVERY_MS)) {
+        this.lookedAt = this.now()
+        this.looking = this.leftover().then((pid) => { this.canRestart = !!pid }, () => { this.canRestart = false }).finally(() => { this.looking = null })
+      }
+      let timer
+      if (this.looking) await Promise.race([this.looking, new Promise((resolve) => { timer = setTimeout(resolve, LOOK_WAIT_MS) })])
+      clearTimeout(timer)
+    } catch (err) { this.canRestart = false; this.log(`engine check failed: ${err.message}`) }
+  }
+
+  silent () { return this.watch.silent() }
+
+  state () {
+    const up = this.seen()
+    if (up && !this.silent()) return 'running'
+    const t = this.now()
+    if (up && !(this.askedAt !== null && t - this.askedAt < START_WAIT_MS)) return this.canRestart ? 'stuck' : 'not_answering'
+    if (this.askedAt !== null) return t - this.askedAt < START_WAIT_MS ? 'starting' : 'failed'
+    if (this.lastSeen !== null && t - this.lastSeen < RESTART_GRACE_MS) return 'restarting'
+    return this.launcher() ? 'closed' : 'closed_no_start'
+  }
+
+  /** Open it. {ok:true}, or {ok:false, error}. One launch at a time, and never mid-restart. */
+  async start (who) {
+    const s = this.state()
+    if (s === 'running' || s === 'starting') return { ok: true }
+    if (s === 'restarting') return { ok: false, error: 'restarting' }
+    if (s === 'stuck' || s === 'not_answering') return { ok: false, error: s }
+    return this.open(who)
+  }
+
+  /** Close a stuck engine a closed app left behind, then open IRIS Desktop. Checked again right here. */
+  async restart (who) {
+    if (this.busy) return { ok: true }
+    this.busy = true
+    try {
+      await this.check()
+      const s = this.state()
+      if (s === 'running' || s === 'starting') return { ok: true }
+      if (s !== 'stuck') return { ok: false, error: s }
+      this.log(`closing a stuck IRIS engine, asked by ${who ? `viewer ${who.id} (${who.role})` : 'the owner'}`)
+      this.askedAt = this.now()
+      if (!(await this.close())) { this.askedAt = null; this.log('could not close it'); return { ok: false, error: 'restart_failed' } }
+      return await this.open(who)
+    } finally { this.busy = false }
+  }
+
+  async open (who) {
+    const l = this.launcher()
+    if (!l) return { ok: false, error: 'cannot_start' }
+    this.askedAt = this.now()
+    this.log(`starting IRIS Desktop, asked by ${who ? `viewer ${who.id} (${who.role})` : 'the owner'}`)
+    const r = await this.run(l)
+    if (r.ok) return r
+    this.askedAt = null
+    this.log(`could not start IRIS Desktop: ${r.why}`)
+    return { ok: false, error: 'start_failed' }
+  }
+}
+
 /** The server, started and stopped as the owner's switch changes. `tick()` never throws. */
 class PhoneEndpoint {
-  constructor ({ getKey, getNodeId, access, keyRevoked, screen = () => machineScreen(), home = os.homedir(), now = () => Date.now(), log = (m) => console.log(`[phone] ${m}`) }) {
+  constructor ({ getKey, getNodeId, access, keyRevoked, screen = () => machineScreen(), home = os.homedir(), now = () => Date.now(), log = (m) => console.log(`[phone] ${m}`), launcher = desktopLauncher, run = launch, name = () => os.hostname().replace(/\.local$/, ''), leftover = () => leftoverEngine({ home }), close = () => closeLeftover({ find: leftover }), pageWaitMs }) {
+    this.desktop = new DesktopState({ engine: () => liveDesktopEngine(home), launcher, run, now, log, leftover, close })
     Object.assign(this, { home, now, log, screen })
     // The engine's version, for the heartbeat (#195776): which base it was read from, and when.
     this.engineVersion = null
@@ -505,7 +661,10 @@ class PhoneEndpoint {
       access: access || OPEN_ACCESS,
       keyRevoked: keyRevoked || (() => false),
       now,
-      log
+      log,
+      desktop: this.desktop,
+      name,
+      pageWaitMs
     })
   }
 
@@ -521,6 +680,8 @@ class PhoneEndpoint {
         this.dropConnections()
       }
       this.dropRemoved()
+      this.desktop.seen()
+      this.desktop.check()
       this.refreshEngineVersion().catch(() => {})
     } catch (err) {
       this.log(`tick failed: ${err.message}`)
@@ -617,6 +778,9 @@ class PhoneEndpoint {
       // This daemon verifies hp2 passes (#194804). The platform mints hp2 only for a machine that
       // says so, so a phone reaching an older daemon still gets an hp1 it can use.
       hp2: true,
+      // A browser sent here while IRIS Desktop is closed gets a page that can open it, not JSON. The
+      // web launcher sends people on only when this is true, and explains it itself otherwise.
+      closed_page: true,
       // This machine has a screen its owner can open at <url>/__iris/screen/ (#196094).
       screen: !!this.screen(),
       updated_at: new Date(this.now()).toISOString()
@@ -624,4 +788,4 @@ class PhoneEndpoint {
   }
 }
 
-module.exports = { PhoneEndpoint, liveUrls, createHandlers, screenPath, machineScreen, SCREEN_PREFIX, SCREEN_OWNER_ONLY, verifyToken, signToken, signToken2, decodeViewer, forwardHeaders, extractToken, readSettings, settingsFile, MAX_TTL_S, APP_ORIGINS, HEALTH, NOT_A_MEMBER, KEY_CHANGED }
+module.exports = { PhoneEndpoint, DesktopState, RESTART_GRACE_MS, START_WAIT_MS, liveUrls, createHandlers, screenPath, machineScreen, SCREEN_PREFIX, SCREEN_OWNER_ONLY, verifyToken, signToken, signToken2, decodeViewer, forwardHeaders, extractToken, readSettings, settingsFile, MAX_TTL_S, APP_ORIGINS, HEALTH, NOT_A_MEMBER, KEY_CHANGED }
