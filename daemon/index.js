@@ -34,6 +34,7 @@ const { detectTailscaleIp } = require('./tailscale-address')
 const { healNodeKey, pickUpNodeKey, isRejectedKey } = require('./node-key-heal')
 const { NodeAccess, SYNC_MS: ACCESS_SYNC_MS } = require('./node-access')
 const { MachineKeyClaimer, mentionsInvalidMachineKey } = require('../lib/machine-key')
+const { awaitingOwner, adoptOwner } = require('../lib/machine-owner')
 const { deriveSessionStatus, sessionActivity, sessionReportFields, SESSIONS_PER_PROVIDER_LIMIT } = require('./session-status')
 const { sessionLabel } = require('./session-label')
 const { LoopLiveness } = require('./loop-liveness')
@@ -576,7 +577,9 @@ class Daemon {
     this.access = new NodeAccess({
       getNodeId: () => this.nodeId,
       request: (p) => this.cloud.get(p),
-      onKeyRejected: () => this._pickUpNodeKey('access list')
+      onKeyRejected: () => this._pickUpNodeKey('access list'),
+      awaitingOwner,
+      onOwner: (id) => { if (adoptOwner(id)) { this._userId = id; console.log(`[access] this machine now belongs to user ${id}`) } }
     })
     // The machine's own limited key (#195866): collect a re-minted one with the node key — now (a
     // rotation may have happened while the daemon was down), after a node-key rotation is picked up,
