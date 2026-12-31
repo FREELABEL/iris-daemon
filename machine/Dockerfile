@@ -44,8 +44,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 WORKDIR /e
 RUN arch="$( [ "${TARGETARCH:-amd64}" = "arm64" ] && echo arm64 || echo x64 )" \
  && curl -fsSL "https://heyiris.io/releases/download/desktop-v${DESKTOP_VERSION}/IRIS-tauri-linux-${arch}.deb" -o iris.deb \
- && dpkg-deb -x iris.deb x && install -m 755 x/usr/bin/iris-cli /e/iris-cli && rm -rf x iris.deb \
- && ./iris-cli --version
+ && dpkg-deb -x iris.deb x && install -m 755 x/usr/bin/iris-cli /e/iris-cli && rm -rf x iris.deb
+# The engine must BE the version asked for (#198263). A desktop release that does not build Linux copies
+# the previous .deb under its own version: desktop-v1.18.357 carries engine 1.18.348. Without this the
+# image says it has a fix it does not have.
+RUN got="$(./iris-cli --version)" && if [ "$got" != "$DESKTOP_VERSION" ]; then \
+      echo "desktop-v${DESKTOP_VERSION} carries an older Linux engine ($got). Use a release run with linux=build." >&2; exit 1; fi
 
 # ── the machine ──
 FROM ${NODE_IMAGE}
