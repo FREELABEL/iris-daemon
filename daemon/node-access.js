@@ -55,13 +55,16 @@ class NodeAccess {
    * @param {() => string|null} o.getNodeId
    * @param {(path: string) => Promise<any>} o.request  GET with the node key; rejects with err.statusCode on HTTP errors
    * @param {() => any} [o.onKeyRejected]  called on a 401 (the key was rotated)
+   * @param {(ownerId: number) => any} [o.onOwner]  called after every answer, with the owner it names
+   * @param {() => boolean} [o.awaitingOwner]  a machine made ahead of time that nobody has taken yet
    */
-  constructor ({ getNodeId, request, onKeyRejected = () => {}, now = () => Date.now(), log = (m) => console.log(`[access] ${m}`) }) {
-    Object.assign(this, { getNodeId, request, onKeyRejected, now, log })
+  constructor ({ getNodeId, request, onKeyRejected = () => {}, onOwner = () => {}, awaitingOwner = () => false, now = () => Date.now(), log = (m) => console.log(`[access] ${m}`) }) {
+    Object.assign(this, { getNodeId, request, onKeyRejected, onOwner, awaitingOwner, now, log })
     this.state = null
     this.syncedAt = null
     this.lastError = null
     this.running = null
+    this.askedAt = 0
   }
 
   /** Has the platform ever answered? Until it has, nobody is refused (today's behaviour). */
@@ -72,8 +75,16 @@ class NodeAccess {
    * owner). True for everyone while the platform has never answered.
    */
   allows (who) {
+    if (who && !this.state) this._firstVisitor()
     if (!who || !this.state) return true
     return who.id === this.state.ownerId || this.state.memberIds.has(who.id)
+  }
+
+  /** Someone holds a signed pass for a machine nobody owned: ask who owns it now, not in a minute. */
+  _firstVisitor () {
+    if (this.now() - this.askedAt < 2000 || !this.awaitingOwner()) return
+    this.askedAt = this.now()
+    this.sync()
   }
 
   /**
@@ -116,6 +127,7 @@ class NodeAccess {
     this.state = next
     this.syncedAt = this.now()
     this.lastError = null
+    try { this.onOwner(next.ownerId) } catch (e) { this.log(`could not save the owner: ${e.code || e.message}`) }
     if (before) {
       const gone = [...before.memberIds].filter((id) => !next.memberIds.has(id))
       if (gone.length) this.log(`no longer members: ${gone.join(', ')}`)
